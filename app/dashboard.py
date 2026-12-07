@@ -22,8 +22,6 @@ except ImportError:
     HAS_PLOTLY = False
 
 from app.db_store import (
-    WINDMILL_TOKEN,
-    WINDMILL_WEBHOOK_URL,
     attempt_login,
     clear_user_events,
     complete_password_reset,
@@ -77,14 +75,21 @@ COLUMN_ALIASES = {
     "is_annual_plan": ["is_annual_plan", "annual_plan", "is_annual", "contract_type", "plan_type", "billing_cycle"],
 }
 
-init_db()
+
+@st.cache_resource
+def ensure_database_initialized() -> bool:
+    init_db()
+    return True
+
+
+ensure_database_initialized()
 
 
 def mount_full_screen_milky_way() -> None:
     st.markdown(
         """
         <style>
-        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
         html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
             font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -92,23 +97,8 @@ def mount_full_screen_milky_way() -> None:
             color: #E6EDF3;
         }
         [data-testid="stSidebar"] {
-            background: rgba(9, 12, 16, 0.72) !important;
-            backdrop-filter: blur(6px);
-        }
-        [data-testid="stIFrame"] {
-            position: fixed !important;
-            inset: 0 !important;
-            width: 100vw !important;
-            height: 100vh !important;
-            z-index: 0 !important;
-            pointer-events: none !important;
-            border: none !important;
-        }
-        [data-testid="stIFrame"] > iframe {
-            width: 100vw !important;
-            height: 100vh !important;
-            border: none !important;
-            pointer-events: none !important;
+            background: rgba(9, 12, 18, 0.56) !important;
+            backdrop-filter: blur(5px);
         }
         .block-container {
             position: relative;
@@ -120,29 +110,42 @@ def mount_full_screen_milky_way() -> None:
             display: flex;
             align-items: center;
             justify-content: space-between;
-            background: rgba(16, 22, 32, 0.76);
+            background: rgba(12, 18, 30, 0.52);
             backdrop-filter: blur(8px);
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            border-radius: 12px;
-            padding: 14px 20px;
-            margin-bottom: 14px;
+            border: 1px solid rgba(165, 195, 255, 0.24);
+            border-radius: 14px;
+            padding: 18px 24px;
+            margin-bottom: 18px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
         }
-        .brand-cluster { display: flex; align-items: center; gap: 14px; }
+        .brand-cluster { display: flex; align-items: center; gap: 16px; }
         .crown-box {
-            width: 46px;
-            height: 46px;
-            min-width: 46px;
-            border-radius: 10px;
-            background: #090C10;
-            border: 1px solid #30363D;
+            width: 54px;
+            height: 54px;
+            min-width: 54px;
+            border-radius: 12px;
+            background: rgba(9, 12, 18, 0.85);
+            border: 1px solid rgba(229, 169, 60, 0.45);
             display: flex;
             align-items: center;
             justify-content: center;
         }
+        .hero-title {
+            font-size: 28px;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+            line-height: 1.15;
+            color: #F8FAFC;
+        }
+        .hero-sub {
+            font-size: 14px;
+            color: #CBD5E1;
+            margin-top: 3px;
+        }
         .stat-tile {
-            background: rgba(16, 22, 32, 0.76);
+            background: rgba(12, 18, 30, 0.54);
             backdrop-filter: blur(8px);
-            border: 1px solid rgba(148, 163, 184, 0.22);
+            border: 1px solid rgba(165, 195, 255, 0.22);
             border-radius: 12px;
             padding: 16px 18px;
         }
@@ -151,31 +154,31 @@ def mount_full_screen_milky_way() -> None:
             font-weight: 600;
             letter-spacing: 0.08em;
             text-transform: uppercase;
-            color: #8B949E;
+            color: #94A3B8;
         }
         .stat-num {
             font-family: 'JetBrains Mono', monospace;
             font-size: 26px;
             font-weight: 600;
-            color: #E6EDF3;
+            color: #F8FAFC;
             margin: 6px 0 4px 0;
         }
         .stat-note-pos { font-size: 12px; color: #3FB950; font-weight: 500; }
         .stat-note-amber { font-size: 12px; color: #E5A93C; font-weight: 500; }
         .caption-box {
-            background: rgba(14, 19, 28, 0.80);
+            background: rgba(12, 18, 30, 0.58);
             border-left: 2px solid #E5A93C;
             padding: 10px 14px;
             border-radius: 0 8px 8px 0;
-            color: #9DA7B3;
+            color: #CBD5E1;
             font-size: 13px;
             margin-top: 8px;
             margin-bottom: 16px;
         }
         .pill-pos {
-            background: rgba(63, 185, 80, 0.14);
+            background: rgba(63, 185, 80, 0.16);
             color: #3FB950;
-            border: 1px solid rgba(63, 185, 80, 0.35);
+            border: 1px solid rgba(63, 185, 80, 0.4);
             padding: 6px 12px;
             border-radius: 6px;
             font-family: 'JetBrains Mono', monospace;
@@ -184,9 +187,9 @@ def mount_full_screen_milky_way() -> None:
             display: inline-block;
         }
         .pill-neg {
-            background: rgba(248, 81, 73, 0.14);
+            background: rgba(248, 81, 73, 0.16);
             color: #F85149;
-            border: 1px solid rgba(248, 81, 73, 0.35);
+            border: 1px solid rgba(248, 81, 73, 0.4);
             padding: 6px 12px;
             border-radius: 6px;
             font-family: 'JetBrains Mono', monospace;
@@ -195,9 +198,9 @@ def mount_full_screen_milky_way() -> None:
             display: inline-block;
         }
         .pill-neu {
-            background: rgba(139, 148, 158, 0.14);
-            color: #9DA7B3;
-            border: 1px solid rgba(139, 148, 158, 0.35);
+            background: rgba(148, 163, 184, 0.16);
+            color: #CBD5E1;
+            border: 1px solid rgba(148, 163, 184, 0.4);
             padding: 6px 12px;
             border-radius: 6px;
             font-family: 'JetBrains Mono', monospace;
@@ -210,133 +213,163 @@ def mount_full_screen_milky_way() -> None:
         unsafe_allow_html=True,
     )
 
-    galaxy_html = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <style>
-        html, body {
-          margin: 0;
-          padding: 0;
-          width: 100%;
-          height: 100%;
-          overflow: hidden;
-          background: #020409;
+    galaxy_launcher = """
+    <script>
+    (function() {
+        const targetWin = window.parent || window;
+        const targetDoc = targetWin.document || document;
+        if (!targetDoc || !targetDoc.body) return;
+
+        let canvas = targetDoc.getElementById('causal-galaxy-bg-canvas');
+        if (!canvas) {
+            canvas = targetDoc.createElement('canvas');
+            canvas.id = 'causal-galaxy-bg-canvas';
+            canvas.style.cssText = [
+                'position: fixed',
+                'inset: 0',
+                'width: 100vw',
+                'height: 100vh',
+                'z-index: 0',
+                'pointer-events: none',
+                'background: #02040a'
+            ].join(';');
+            targetDoc.body.prepend(canvas);
         }
-        canvas {
-          display: block;
-          width: 100%;
-          height: 100%;
-        }
-      </style>
-    </head>
-    <body>
-      <canvas id="milkyWayCanvas"></canvas>
-      <script>
-        const canvas = document.getElementById('milkyWayCanvas');
+
+        if (targetWin.__causalGalaxyLoopStarted) return;
+        targetWin.__causalGalaxyLoopStarted = true;
+
         const ctx = canvas.getContext('2d');
+        let pointerX = 0.0;
+        let pointerY = 0.0;
+        let smoothX = 0.0;
+        let smoothY = 0.0;
+
+        targetWin.addEventListener('mousemove', function(e) {
+            const w = targetWin.innerWidth || 1280;
+            const h = targetWin.innerHeight || 720;
+            pointerX = (e.clientX / Math.max(1, w) - 0.5) * 2.0;
+            pointerY = (e.clientY / Math.max(1, h) - 0.5) * 2.0;
+        }, { passive: true });
 
         function resize() {
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          canvas.width = Math.floor(window.innerWidth * dpr);
-          canvas.height = Math.floor(window.innerHeight * dpr);
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            const dpr = Math.min(targetWin.devicePixelRatio || 1, 2);
+            const w = targetWin.innerWidth || targetDoc.documentElement.clientWidth || 1280;
+            const h = targetWin.innerHeight || targetDoc.documentElement.clientHeight || 720;
+            canvas.width = Math.floor(w * dpr);
+            canvas.height = Math.floor(h * dpr);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         }
         resize();
-        window.addEventListener('resize', resize);
+        targetWin.addEventListener('resize', resize);
 
-        const bgStars = Array.from({ length: 650 }, () => ({
-          x: Math.random(),
-          y: Math.random(),
-          r: 0.3 + Math.random() * 1.45,
-          a: 0.2 + Math.random() * 0.8,
-          tw: Math.random() * Math.PI * 2,
-          tone: Math.random()
-        }));
+        const fieldStars = Array.from({ length: 900 }, function() {
+            return {
+                nx: Math.random(),
+                ny: Math.random(),
+                r: 0.4 + Math.random() * 1.8,
+                depth: 0.25 + Math.random() * 1.15,
+                alpha: 0.25 + Math.random() * 0.72,
+                phase: Math.random() * Math.PI * 2,
+                tint: Math.random()
+            };
+        });
 
-        const armStars = [];
-        for (let arm = 0; arm < 4; arm++) {
-          const armAngle = (arm / 4) * Math.PI * 2;
-          for (let i = 0; i < 420; i++) {
-            const u = Math.pow(Math.random(), 0.72);
-            const radius = 14 + u * 620;
-            const spiralTwist = u * 3.8;
-            const spread = (Math.random() - 0.5) * (18 + u * 85);
-            armStars.push({
-              radius,
-              angle: armAngle + spiralTwist + spread / Math.max(35, radius),
-              r: 0.45 + Math.random() * 1.65 * (1.25 - u * 0.35),
-              u,
-              a: 0.14 + Math.random() * 0.62
-            });
-          }
+        const spiralParticles = [];
+        const arms = 5;
+        for (let a = 0; a < arms; a++) {
+            const baseAngle = (a / arms) * Math.PI * 2;
+            for (let i = 0; i < 520; i++) {
+                const u = Math.pow(Math.random(), 0.68);
+                const dist = 16 + u * 760;
+                const twist = u * 4.4;
+                const scatter = (Math.random() - 0.5) * (16 + u * 92);
+                spiralParticles.push({
+                    dist: dist,
+                    angle: baseAngle + twist + scatter / Math.max(32, dist),
+                    r: 0.6 + Math.random() * 2.1 * (1.28 - u * 0.35),
+                    u: u,
+                    alpha: 0.28 + Math.random() * 0.68,
+                    phase: Math.random() * Math.PI * 2
+                });
+            }
         }
 
-        let t = 0;
-        function render() {
-          t += 0.008;
-          const w = window.innerWidth;
-          const h = window.innerHeight;
-          const cx = w * 0.52;
-          const cy = h * 0.50;
-          const tilt = -0.24;
+        let tick = 0;
+        function draw() {
+            tick += 0.0085;
+            smoothX += (pointerX - smoothX) * 0.055;
+            smoothY += (pointerY - smoothY) * 0.055;
 
-          ctx.fillStyle = '#020409';
-          ctx.fillRect(0, 0, w, h);
+            const w = targetWin.innerWidth || targetDoc.documentElement.clientWidth || 1280;
+            const h = targetWin.innerHeight || targetDoc.documentElement.clientHeight || 720;
+            const maxDim = Math.max(w, h);
 
-          for (const s of bgStars) {
-            const sx = s.x * w;
-            const sy = s.y * h;
-            const pulse = 0.7 + 0.3 * Math.sin(t * 4.2 + s.tw);
-            const rgb = s.tone > 0.72 ? '255, 226, 182' : s.tone < 0.25 ? '175, 210, 255' : '232, 240, 255';
-            ctx.fillStyle = `rgba(${rgb}, ${(s.a * pulse).toFixed(3)})`;
-            ctx.beginPath();
-            ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
-            ctx.fill();
-          }
+            ctx.fillStyle = '#02040b';
+            ctx.fillRect(0, 0, w, h);
 
-          const coreGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(w, h) * 0.52);
-          coreGlow.addColorStop(0, 'rgba(255, 236, 190, 0.32)');
-          coreGlow.addColorStop(0.22, 'rgba(167, 139, 250, 0.14)');
-          coreGlow.addColorStop(0.55, 'rgba(56, 189, 248, 0.06)');
-          coreGlow.addColorStop(1, 'rgba(2, 4, 9, 0)');
-          ctx.fillStyle = coreGlow;
-          ctx.fillRect(0, 0, w, h);
+            for (let i = 0; i < fieldStars.length; i++) {
+                const s = fieldStars[i];
+                const px = ((s.nx * w + smoothX * 36 * s.depth) % w + w) % w;
+                const py = ((s.ny * h + smoothY * 28 * s.depth) % h + h) % h;
+                const twinkle = 0.68 + 0.32 * Math.sin(tick * 3.8 + s.phase);
+                const rgb = s.tint > 0.72 ? '255, 228, 185' : (s.tint < 0.28 ? '125, 211, 252' : '238, 244, 255');
+                ctx.fillStyle = 'rgba(' + rgb + ',' + (s.alpha * twinkle).toFixed(3) + ')';
+                ctx.beginPath();
+                ctx.arc(px, py, s.r, 0, Math.PI * 2);
+                ctx.fill();
+            }
 
-          for (const p of armStars) {
-            const ang = p.angle + t * 0.14;
-            const lx = Math.cos(ang) * p.radius;
-            const ly = Math.sin(ang) * p.radius * 0.45;
-            const rx = lx * Math.cos(tilt) - ly * Math.sin(tilt);
-            const ry = lx * Math.sin(tilt) + ly * Math.cos(tilt);
-            const px = cx + rx;
-            const py = cy + ry;
+            const cx = w * 0.52 + smoothX * 26;
+            const cy = h * 0.50 + smoothY * 20;
+            const tilt = -0.26 + smoothX * 0.06;
 
-            const warm = Math.max(0, 1 - p.u * 1.25);
-            const rCol = Math.round(155 + warm * 100);
-            const gCol = Math.round(195 + warm * 38);
-            const bCol = Math.round(255 - warm * 82);
+            const nebula = ctx.createRadialGradient(cx, cy, 8, cx, cy, maxDim * 0.58);
+            nebula.addColorStop(0.0, 'rgba(255, 238, 196, 0.34)');
+            nebula.addColorStop(0.18, 'rgba(192, 132, 252, 0.18)');
+            nebula.addColorStop(0.45, 'rgba(56, 189, 248, 0.10)');
+            nebula.addColorStop(0.78, 'rgba(30, 58, 138, 0.05)');
+            nebula.addColorStop(1.0, 'rgba(2, 4, 11, 0.0)');
+            ctx.fillStyle = nebula;
+            ctx.fillRect(0, 0, w, h);
 
-            ctx.fillStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${p.a.toFixed(3)})`;
-            ctx.beginPath();
-            ctx.arc(px, py, p.r, 0, Math.PI * 2);
-            ctx.fill();
-          }
+            const scaleRadius = maxDim / 1180;
+            for (let i = 0; i < spiralParticles.length; i++) {
+                const p = spiralParticles[i];
+                const ang = p.angle + tick * 0.16 + smoothX * (0.14 + p.u * 0.22);
+                const rad = p.dist * scaleRadius;
+                const lx = Math.cos(ang) * rad;
+                const ly = Math.sin(ang) * rad * (0.46 + smoothY * 0.04);
+                const rx = lx * Math.cos(tilt) - ly * Math.sin(tilt);
+                const ry = lx * Math.sin(tilt) + ly * Math.cos(tilt);
+                const sx = cx + rx;
+                const sy = cy + ry;
 
-          requestAnimationFrame(render);
+                const coreMix = Math.max(0, 1 - p.u * 1.2);
+                const rCol = Math.round(115 + coreMix * 140);
+                const gCol = Math.round(195 + coreMix * 42);
+                const bCol = Math.round(255 - coreMix * 75);
+                const pulse = 0.78 + 0.22 * Math.sin(tick * 2.6 + p.phase);
+
+                ctx.fillStyle = 'rgba(' + rCol + ',' + gCol + ',' + bCol + ',' + Math.min(1, p.alpha * pulse).toFixed(3) + ')';
+                ctx.beginPath();
+                ctx.arc(sx, sy, p.r * Math.max(0.85, scaleRadius), 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            targetWin.requestAnimationFrame(draw);
         }
-        requestAnimationFrame(render);
-      </script>
-    </body>
-    </html>
+        targetWin.requestAnimationFrame(draw);
+    })();
+    </script>
     """
-    components.html(galaxy_html, height=1, scrolling=False)
+    components.html(galaxy_launcher, height=0, scrolling=False)
 
 
 mount_full_screen_milky_way()
 
 CROWN_SVG = """
-<svg width="28" height="28" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+<svg width="34" height="34" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
   <path d="M11 43 L16 21 L27 31 L32 16 L37 31 L48 21 L53 43 Z"
         fill="#E5A93C" stroke="#C68B24" stroke-width="2" stroke-linejoin="round"/>
   <rect x="12" y="47" width="40" height="5" rx="2" fill="#E6EDF3"/>
@@ -351,10 +384,6 @@ if "last_auth_notice" not in st.session_state:
     st.session_state.last_auth_notice = None
 if "last_alert_triggered" not in st.session_state:
     st.session_state.last_alert_triggered = False
-if "windmill_url_override" not in st.session_state:
-    st.session_state.windmill_url_override = WINDMILL_WEBHOOK_URL
-if "windmill_token_override" not in st.session_state:
-    st.session_state.windmill_token_override = WINDMILL_TOKEN
 
 if st.session_state.auth_user is None:
     st.markdown(
@@ -363,8 +392,8 @@ if st.session_state.auth_user is None:
             <div class="brand-cluster">
                 <div class="crown-box">{CROWN_SVG}</div>
                 <div>
-                    <div style="font-size:18px; font-weight:700; color:#E6EDF3;">Causal Retention Workbench</div>
-                    <div style="font-size:13px; color:#8B949E;">Counterfactual Uplift &bull; Windmill Open-Source Automation</div>
+                    <div class="hero-title">Causal Retention Workbench</div>
+                    <div class="hero-sub">Counterfactual Uplift &bull; Autonomous Customer Retention Intelligence</div>
                 </div>
             </div>
         </div>
@@ -372,14 +401,14 @@ if st.session_state.auth_user is None:
         unsafe_allow_html=True,
     )
 
-    _, center_col, _ = st.columns([1.0, 1.4, 1.0])
+    _, center_col, _ = st.columns([1.0, 1.35, 1.0])
     with center_col:
         if st.session_state.auth_mode == "login":
-            st.markdown("### Sign In")
-            st.caption("Sign in with your username and password. 3 wrong attempts trigger a Windmill security alert.")
+            st.markdown("## Sign In")
+            st.caption("Sign in with your username and password. 3 wrong attempts trigger a security alert email.")
 
             with st.form("login_form"):
-                u_in = st.text_input("Username", placeholder="e.g. sameerpasha0166")
+                u_in = st.text_input("Username", placeholder="Enter username")
                 p_in = st.text_input("Password", type="password", placeholder="Enter password")
                 if st.form_submit_button("Sign In", type="primary", use_container_width=True):
                     user_obj, msg, alerted = attempt_login(u_in, p_in)
@@ -410,13 +439,13 @@ if st.session_state.auth_user is None:
                     st.rerun()
 
         elif st.session_state.auth_mode == "signup":
-            st.markdown("### Sign Up")
-            st.caption("Create an account with your email to receive Windmill welcome & password-reset alerts.")
+            st.markdown("## Sign Up")
+            st.caption("Create an account to receive a welcome email and password-reset alerts.")
 
             with st.form("signup_form"):
                 d_reg = st.text_input("Full Name", placeholder="Your full name")
                 u_reg = st.text_input("Username", placeholder="Choose username")
-                e_reg = st.text_input("Email Address", placeholder="you@example.com")
+                e_reg = st.text_input("Email Address", placeholder="name@example.com")
                 p_reg = st.text_input("Password (min 6 chars)", type="password", placeholder="Create password")
                 if st.form_submit_button("Create Account", type="primary", use_container_width=True):
                     ok, msg = register_user(u_reg, d_reg, e_reg, p_reg)
@@ -430,12 +459,12 @@ if st.session_state.auth_user is None:
                 st.rerun()
 
         else:
-            st.markdown("### Forgot Password")
-            st.caption("Step 1: Enter both your Username and Registered Email, then click Send Reset Code. Step 2: Enter the 6-digit code and new password.")
+            st.markdown("## Forgot Password")
+            st.caption("Step 1: Enter your Username and Registered Email, then click Send Reset Code. Step 2: Enter the 6-digit code and new password.")
 
             with st.form("send_code_form"):
-                f_user = st.text_input("Username", placeholder="e.g. sameerpasha0166")
-                f_email = st.text_input("Registered Email", placeholder="e.g. sameerpasha0166@gmail.com")
+                f_user = st.text_input("Username", placeholder="Enter username")
+                f_email = st.text_input("Registered Email", placeholder="name@example.com")
                 if st.form_submit_button("Send Reset Code", type="primary", use_container_width=True):
                     ok, msg, _ = send_forgot_password_code(f_user, f_email)
                     if ok:
@@ -444,10 +473,10 @@ if st.session_state.auth_user is None:
                         st.error(msg)
 
             with st.form("confirm_reset_form"):
-                c_user = st.text_input("Username", key="c_u")
-                c_email = st.text_input("Registered Email", key="c_e")
-                c_code = st.text_input("6-Digit Reset Code", placeholder="Enter 6 digits from email or local notice")
-                c_new_pw = st.text_input("New Password (min 6 chars)", type="password")
+                c_user = st.text_input("Username", key="c_u", placeholder="Enter username")
+                c_email = st.text_input("Registered Email", key="c_e", placeholder="name@example.com")
+                c_code = st.text_input("6-Digit Reset Code", placeholder="Enter 6-digit code")
+                c_new_pw = st.text_input("New Password (min 6 chars)", type="password", placeholder="Enter new password")
                 if st.form_submit_button("Confirm New Password", type="primary", use_container_width=True):
                     ok, msg = complete_password_reset(c_user, c_email, c_code, c_new_pw)
                     if ok:
@@ -460,22 +489,6 @@ if st.session_state.auth_user is None:
             if st.button("Back to Sign In", use_container_width=True):
                 st.session_state.auth_mode = "login"
                 st.rerun()
-
-        with st.expander("Windmill Mail Webhook & SMTP"):
-            wm_u = st.text_input(
-                "Windmill Webhook URL",
-                value=st.session_state.windmill_url_override,
-                placeholder="http://localhost:8001/api/w/main/jobs/run/p/f/auth_mailer",
-            )
-            wm_t = st.text_input(
-                "Windmill Bearer Token (if required)",
-                value=st.session_state.windmill_token_override,
-                type="password",
-            )
-            if st.button("Save Windmill Config"):
-                st.session_state.windmill_url_override = wm_u.strip()
-                st.session_state.windmill_token_override = wm_t.strip()
-                st.success("Windmill settings updated.")
 
     st.stop()
 
@@ -626,19 +639,19 @@ with top_l:
             <div class="brand-cluster">
                 <div class="crown-box">{CROWN_SVG}</div>
                 <div>
-                    <div style="font-size:18px; font-weight:700; color:#E6EDF3;">Causal Retention Workbench</div>
-                    <div style="font-size:13px; color:#8B949E;">
+                    <div class="hero-title">Causal Retention Workbench</div>
+                    <div class="hero-sub">
                         Operator: <span class="mono" style="color:#E5A93C;">@{active_user['username']}</span> ({active_user['display_name']})
                     </div>
                 </div>
             </div>
-            <div class="mono" style="font-size:12px; color:#3FB950;">WINDMILL + ENGINE ACTIVE</div>
+            <div class="mono" style="font-size:12px; color:#3FB950;">ENGINE ACTIVE</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 with top_r:
-    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     if st.button("Sign Out", use_container_width=True):
         st.session_state.auth_user = None
         st.rerun()
