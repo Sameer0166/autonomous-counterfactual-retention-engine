@@ -91,11 +91,20 @@ with left:
     summary["avg_pred_cate"] = summary["avg_pred_cate"].round(4)
     summary["avg_true_cate"] = summary["avg_true_cate"].round(4)
     summary["avg_net_value"] = summary["avg_net_value"].round(2)
-    st.dataframe(summary, use_container_width=True, hide_index=True)
+    st.dataframe(summary, width="stretch", hide_index=True)
 
 with right:
     st.subheader("Predicted CATE Distribution")
-    st.bar_chart(df_sim["pred_cate_cf"].clip(-0.4, 0.5).value_counts(bins=20).sort_index())
+    clipped = df_sim["pred_cate_cf"].clip(-0.35, 0.45)
+    binned = pd.cut(clipped, bins=16)
+    hist_df = (
+        binned.value_counts()
+        .sort_index()
+        .reset_index()
+    )
+    hist_df.columns = ["interval", "customers"]
+    hist_df["cate_midpoint"] = hist_df["interval"].apply(lambda iv: round(float(iv.mid), 2))
+    st.bar_chart(hist_df.set_index("cate_midpoint")["customers"], width="stretch")
 
 st.divider()
 
