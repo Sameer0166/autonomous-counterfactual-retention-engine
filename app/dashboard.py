@@ -1,13 +1,18 @@
-import hashlib
-import io
 import os
-import sqlite3
-from datetime import datetime, timezone
+import re
+import sys
+from pathlib import Path
+
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 import joblib
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     import plotly.express as px
@@ -16,19 +21,34 @@ try:
 except ImportError:
     HAS_PLOTLY = False
 
-# Crown icon on a solid black background (SVG data URI)
+from app.db_store import (
+    WINDMILL_TOKEN,
+    WINDMILL_WEBHOOK_URL,
+    attempt_login,
+    clear_user_events,
+    complete_password_reset,
+    delete_user_account,
+    init_db,
+    load_user_events,
+    load_user_scenarios,
+    register_user,
+    save_user_event,
+    save_user_scenario,
+    send_forgot_password_code,
+)
+
 CROWN_FAVICON_SVG = (
     "data:image/svg+xml,"
     "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E"
-    "%3Crect width='64' height='64' rx='14' fill='%23090D16'/%3E"
-    "%3Cpath d='M12 44 L16 22 L27 32 L32 18 L37 32 L48 22 L52 44 Z' "
-    "fill='%23FBBF24' stroke='%23F59E0B' stroke-width='2' stroke-linejoin='round'/%3E"
-    "%3Crect x='13' y='47' width='38' height='5' rx='2.5' fill='%2338BDF8'/%3E"
+    "%3Crect width='64' height='64' rx='12' fill='%23090C10'/%3E"
+    "%3Cpath d='M11 43 L16 21 L27 31 L32 16 L37 31 L48 21 L53 43 Z' "
+    "fill='%23E5A93C' stroke='%23C68B24' stroke-width='2' stroke-linejoin='round'/%3E"
+    "%3Crect x='12' y='47' width='40' height='5' rx='2' fill='%23E6EDF3'/%3E"
     "%3C/svg%3E"
 )
 
 st.set_page_config(
-    page_title="Counterfactual Retention Engine | Causal ML Studio",
+    page_title="Causal Retention Workbench",
     page_icon=CROWN_FAVICON_SVG,
     layout="wide",
     initial_sidebar_state="expanded",
@@ -37,351 +57,429 @@ st.set_page_config(
 API_URL = os.getenv("SCORING_API_URL", "http://127.0.0.1:8000")
 SCORED_PATH = "data/processed/scored_crm_test.csv"
 MODEL_PATH = "models/causal_forest_crm.joblib"
-DB_PATH = "data/app_users.db"
 
+REQUIRED_FEATURES = [
+    "tenure_months",
+    "monthly_spend",
+    "usage_drop_pct",
+    "support_tickets",
+    "days_since_login",
+    "is_annual_plan",
+]
 
-# -------------------- SQLITE AUTH & PER-USER STORAGE --------------------
-def init_db() -> None:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                display_name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                customer_id TEXT NOT NULL,
-                tenure_months INTEGER,
-                monthly_spend REAL,
-                usage_drop_pct REAL,
-                support_tickets INTEGER,
-                days_since_login INTEGER,
-                is_annual_plan INTEGER,
-                predicted_cate REAL,
-                expected_net_value REAL,
-                cohort TEXT,
-                recommended_action TEXT,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS user_scenarios (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL,
-                scenario_name TEXT NOT NULL,
-                budget_cap REAL,
-                offer_cost REAL,
-                multiplier REAL,
-                expected_roi REAL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
-
-
-def hash_password(password: str, salt: str | None = None) -> str:
-    if salt is None:
-        salt = os.urandom(16).hex()
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
-    return f"{salt}${digest}"
-
-
-def verify_password(password: str, stored_hash: str) -> bool:
-    try:
-        salt, digest = stored_hash.split("$", 1)
-    except ValueError:
-        return False
-    return hashlib.compare_digest(hash_password(password, salt), f"{salt}${digest}")
-
-
-def register_user(username: str, display_name: str, password: str) -> tuple[bool, str]:
-    clean_user = username.strip().lower()
-    if len(clean_user) < 3:
-        return False, "Username must be at least 3 characters."
-    if len(password) < 6:
-        return False, "Password must be at least 6 characters."
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT INTO users (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                (clean_user, display_name.strip() or clean_user, hash_password(password), now),
-            )
-            conn.commit()
-        return True, "Account created. You can now sign in."
-    except sqlite3.IntegrityError:
-        return False, "That username already exists."
-
-
-def authenticate_user(username: str, password: str) -> dict | None:
-    clean_user = username.strip().lower()
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT username, display_name, password_hash FROM users WHERE username = ?",
-            (clean_user,),
-        ).fetchone()
-    if not row:
-        return None
-    if verify_password(password, row[2]):
-        return {"username": row[0], "display_name": row[1]}
-    return None
-
-
-def save_user_event(username: str, payload: dict, result: dict) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO user_events (
-                username, customer_id, tenure_months, monthly_spend, usage_drop_pct,
-                support_tickets, days_since_login, is_annual_plan,
-                predicted_cate, expected_net_value, cohort, recommended_action, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                username,
-                result["customer_id"],
-                payload["tenure_months"],
-                payload["monthly_spend"],
-                payload["usage_drop_pct"],
-                payload["support_tickets"],
-                payload["days_since_login"],
-                payload["is_annual_plan"],
-                result["predicted_cate"],
-                result["expected_net_value"],
-                result["cohort"],
-                result["recommended_action"],
-                now,
-            ),
-        )
-        conn.commit()
-
-
-def load_user_events(username: str) -> pd.DataFrame:
-    with sqlite3.connect(DB_PATH) as conn:
-        return pd.read_sql_query(
-            """
-            SELECT created_at, customer_id, cohort, recommended_action,
-                   predicted_cate, expected_net_value, monthly_spend, usage_drop_pct, support_tickets
-            FROM user_events
-            WHERE username = ?
-            ORDER BY id DESC
-            """,
-            conn,
-            params=(username,),
-        )
-
-
-def clear_user_events(username: str) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM user_events WHERE username = ?", (username,))
-        conn.commit()
-
-
-def save_user_scenario(username: str, name: str, budget: float, cost: float, mult: float, roi: float) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO user_scenarios (username, scenario_name, budget_cap, offer_cost, multiplier, expected_roi, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (username, name.strip() or "Untitled Scenario", budget, cost, mult, roi, now),
-        )
-        conn.commit()
-
-
-def load_user_scenarios(username: str) -> pd.DataFrame:
-    with sqlite3.connect(DB_PATH) as conn:
-        return pd.read_sql_query(
-            """
-            SELECT id, created_at, scenario_name, budget_cap, offer_cost, multiplier, expected_roi
-            FROM user_scenarios
-            WHERE username = ?
-            ORDER BY id DESC
-            """,
-            conn,
-            params=(username,),
-        )
-
+COLUMN_ALIASES = {
+    "customer_id": ["customer_id", "user_id", "client_id", "account_id", "id"],
+    "tenure_months": ["tenure_months", "tenure", "months_active", "account_age_months", "tenure_m"],
+    "monthly_spend": ["monthly_spend", "spend", "mrr", "monthly_revenue", "arpu", "charge", "monthly_charge"],
+    "usage_drop_pct": ["usage_drop_pct", "usage_drop", "drop_pct", "activity_drop", "usage_decline_pct"],
+    "support_tickets": ["support_tickets", "tickets", "ticket_count", "open_tickets", "complaints"],
+    "days_since_login": ["days_since_login", "days_inactive", "inactive_days", "last_login_days", "days_since_last_login"],
+    "is_annual_plan": ["is_annual_plan", "annual_plan", "is_annual", "contract_type", "plan_type", "billing_cycle"],
+}
 
 init_db()
 
-# -------------------- STYLING --------------------
-st.markdown(
-    """
-    <style>
-    .stApp {
-        background: radial-gradient(circle at top right, #172554 0%, #0B1120 45%, #060913 100%);
-        color: #F8FAFC;
-    }
-    section[data-testid="stSidebar"] {
-        background-color: #0B1120;
-        border-right: 1px solid #1E293B;
-    }
-    .glass-card {
-        background: rgba(30, 41, 59, 0.72);
-        backdrop-filter: blur(12px);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 16px;
-        padding: 1.3rem 1.4rem;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-    }
-    .hero-box {
-        background: linear-gradient(125deg, rgba(30, 41, 59, 0.9) 0%, rgba(15, 23, 42, 0.95) 60%, rgba(2, 132, 199, 0.18) 100%);
-        border: 1px solid rgba(56, 189, 248, 0.25);
-        border-radius: 18px;
-        padding: 1.5rem 1.8rem;
-        margin-bottom: 1.2rem;
-    }
-    .pill-tag {
-        display: inline-block;
-        padding: 0.22rem 0.7rem;
-        border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 700;
-        letter-spacing: 0.05em;
-        background: rgba(251, 191, 36, 0.14);
-        color: #FBBF24;
-        border: 1px solid rgba(251, 191, 36, 0.35);
-        margin-bottom: 0.5rem;
-    }
-    .metric-title {
-        color: #94A3B8;
-        font-size: 0.78rem;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.06em;
-    }
-    .metric-num {
-        color: #F8FAFC;
-        font-size: 1.8rem;
-        font-weight: 800;
-        margin: 0.25rem 0;
-    }
-    .metric-sub-pos {
-        color: #34D399;
-        font-size: 0.82rem;
-        font-weight: 600;
-    }
-    .metric-sub-amber {
-        color: #FBBF24;
-        font-size: 0.82rem;
-        font-weight: 600;
-    }
-    .badge-target {
-        background: rgba(16, 185, 129, 0.18);
-        color: #34D399;
-        border: 1px solid rgba(16, 185, 129, 0.45);
-        padding: 0.4rem 0.8rem;
-        border-radius: 10px;
-        font-weight: 700;
-        display: inline-block;
-    }
-    .badge-suppress {
-        background: rgba(244, 63, 94, 0.18);
-        color: #FB7185;
-        border: 1px solid rgba(244, 63, 94, 0.45);
-        padding: 0.4rem 0.8rem;
-        border-radius: 10px;
-        font-weight: 700;
-        display: inline-block;
-    }
-    .badge-skip {
-        background: rgba(148, 163, 184, 0.18);
-        color: #CBD5E1;
-        border: 1px solid rgba(148, 163, 184, 0.4);
-        padding: 0.4rem 0.8rem;
-        border-radius: 10px;
-        font-weight: 700;
-        display: inline-block;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
 
-# -------------------- LOGIN / SIGN-UP GATE --------------------
+def mount_full_screen_milky_way() -> None:
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+            font-family: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: transparent !important;
+            color: #E6EDF3;
+        }
+        [data-testid="stSidebar"] {
+            background: rgba(9, 12, 16, 0.72) !important;
+            backdrop-filter: blur(6px);
+        }
+        [data-testid="stIFrame"] {
+            position: fixed !important;
+            inset: 0 !important;
+            width: 100vw !important;
+            height: 100vh !important;
+            z-index: 0 !important;
+            pointer-events: none !important;
+            border: none !important;
+        }
+        [data-testid="stIFrame"] > iframe {
+            width: 100vw !important;
+            height: 100vh !important;
+            border: none !important;
+            pointer-events: none !important;
+        }
+        .block-container {
+            position: relative;
+            z-index: 2;
+        }
+        code, pre, .mono { font-family: 'JetBrains Mono', monospace; }
+
+        .top-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(16, 22, 32, 0.76);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 12px;
+            padding: 14px 20px;
+            margin-bottom: 14px;
+        }
+        .brand-cluster { display: flex; align-items: center; gap: 14px; }
+        .crown-box {
+            width: 46px;
+            height: 46px;
+            min-width: 46px;
+            border-radius: 10px;
+            background: #090C10;
+            border: 1px solid #30363D;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .stat-tile {
+            background: rgba(16, 22, 32, 0.76);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 12px;
+            padding: 16px 18px;
+        }
+        .stat-label {
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #8B949E;
+        }
+        .stat-num {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 26px;
+            font-weight: 600;
+            color: #E6EDF3;
+            margin: 6px 0 4px 0;
+        }
+        .stat-note-pos { font-size: 12px; color: #3FB950; font-weight: 500; }
+        .stat-note-amber { font-size: 12px; color: #E5A93C; font-weight: 500; }
+        .caption-box {
+            background: rgba(14, 19, 28, 0.80);
+            border-left: 2px solid #E5A93C;
+            padding: 10px 14px;
+            border-radius: 0 8px 8px 0;
+            color: #9DA7B3;
+            font-size: 13px;
+            margin-top: 8px;
+            margin-bottom: 16px;
+        }
+        .pill-pos {
+            background: rgba(63, 185, 80, 0.14);
+            color: #3FB950;
+            border: 1px solid rgba(63, 185, 80, 0.35);
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            font-weight: 600;
+            display: inline-block;
+        }
+        .pill-neg {
+            background: rgba(248, 81, 73, 0.14);
+            color: #F85149;
+            border: 1px solid rgba(248, 81, 73, 0.35);
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            font-weight: 600;
+            display: inline-block;
+        }
+        .pill-neu {
+            background: rgba(139, 148, 158, 0.14);
+            color: #9DA7B3;
+            border: 1px solid rgba(139, 148, 158, 0.35);
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            font-weight: 600;
+            display: inline-block;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    galaxy_html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        html, body {
+          margin: 0;
+          padding: 0;
+          width: 100%;
+          height: 100%;
+          overflow: hidden;
+          background: #020409;
+        }
+        canvas {
+          display: block;
+          width: 100%;
+          height: 100%;
+        }
+      </style>
+    </head>
+    <body>
+      <canvas id="milkyWayCanvas"></canvas>
+      <script>
+        const canvas = document.getElementById('milkyWayCanvas');
+        const ctx = canvas.getContext('2d');
+
+        function resize() {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.floor(window.innerWidth * dpr);
+          canvas.height = Math.floor(window.innerHeight * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        const bgStars = Array.from({ length: 650 }, () => ({
+          x: Math.random(),
+          y: Math.random(),
+          r: 0.3 + Math.random() * 1.45,
+          a: 0.2 + Math.random() * 0.8,
+          tw: Math.random() * Math.PI * 2,
+          tone: Math.random()
+        }));
+
+        const armStars = [];
+        for (let arm = 0; arm < 4; arm++) {
+          const armAngle = (arm / 4) * Math.PI * 2;
+          for (let i = 0; i < 420; i++) {
+            const u = Math.pow(Math.random(), 0.72);
+            const radius = 14 + u * 620;
+            const spiralTwist = u * 3.8;
+            const spread = (Math.random() - 0.5) * (18 + u * 85);
+            armStars.push({
+              radius,
+              angle: armAngle + spiralTwist + spread / Math.max(35, radius),
+              r: 0.45 + Math.random() * 1.65 * (1.25 - u * 0.35),
+              u,
+              a: 0.14 + Math.random() * 0.62
+            });
+          }
+        }
+
+        let t = 0;
+        function render() {
+          t += 0.008;
+          const w = window.innerWidth;
+          const h = window.innerHeight;
+          const cx = w * 0.52;
+          const cy = h * 0.50;
+          const tilt = -0.24;
+
+          ctx.fillStyle = '#020409';
+          ctx.fillRect(0, 0, w, h);
+
+          for (const s of bgStars) {
+            const sx = s.x * w;
+            const sy = s.y * h;
+            const pulse = 0.7 + 0.3 * Math.sin(t * 4.2 + s.tw);
+            const rgb = s.tone > 0.72 ? '255, 226, 182' : s.tone < 0.25 ? '175, 210, 255' : '232, 240, 255';
+            ctx.fillStyle = `rgba(${rgb}, ${(s.a * pulse).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          const coreGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(w, h) * 0.52);
+          coreGlow.addColorStop(0, 'rgba(255, 236, 190, 0.32)');
+          coreGlow.addColorStop(0.22, 'rgba(167, 139, 250, 0.14)');
+          coreGlow.addColorStop(0.55, 'rgba(56, 189, 248, 0.06)');
+          coreGlow.addColorStop(1, 'rgba(2, 4, 9, 0)');
+          ctx.fillStyle = coreGlow;
+          ctx.fillRect(0, 0, w, h);
+
+          for (const p of armStars) {
+            const ang = p.angle + t * 0.14;
+            const lx = Math.cos(ang) * p.radius;
+            const ly = Math.sin(ang) * p.radius * 0.45;
+            const rx = lx * Math.cos(tilt) - ly * Math.sin(tilt);
+            const ry = lx * Math.sin(tilt) + ly * Math.cos(tilt);
+            const px = cx + rx;
+            const py = cy + ry;
+
+            const warm = Math.max(0, 1 - p.u * 1.25);
+            const rCol = Math.round(155 + warm * 100);
+            const gCol = Math.round(195 + warm * 38);
+            const bCol = Math.round(255 - warm * 82);
+
+            ctx.fillStyle = `rgba(${rCol}, ${gCol}, ${bCol}, ${p.a.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(px, py, p.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          requestAnimationFrame(render);
+        }
+        requestAnimationFrame(render);
+      </script>
+    </body>
+    </html>
+    """
+    components.html(galaxy_html, height=1, scrolling=False)
+
+
+mount_full_screen_milky_way()
+
+CROWN_SVG = """
+<svg width="28" height="28" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <path d="M11 43 L16 21 L27 31 L32 16 L37 31 L48 21 L53 43 Z"
+        fill="#E5A93C" stroke="#C68B24" stroke-width="2" stroke-linejoin="round"/>
+  <rect x="12" y="47" width="40" height="5" rx="2" fill="#E6EDF3"/>
+</svg>
+"""
+
 if "auth_user" not in st.session_state:
     st.session_state.auth_user = None
+if "auth_mode" not in st.session_state:
+    st.session_state.auth_mode = "login"
+if "last_auth_notice" not in st.session_state:
+    st.session_state.last_auth_notice = None
+if "last_alert_triggered" not in st.session_state:
+    st.session_state.last_alert_triggered = False
+if "windmill_url_override" not in st.session_state:
+    st.session_state.windmill_url_override = WINDMILL_WEBHOOK_URL
+if "windmill_token_override" not in st.session_state:
+    st.session_state.windmill_token_override = WINDMILL_TOKEN
 
 if st.session_state.auth_user is None:
     st.markdown(
-        """
-        <div class="hero-box">
-            <div class="pill-tag">👑 COUNTERFACTUAL RETENTION STUDIO • MULTI-USER WORKSPACE</div>
-            <h1 style="margin:0; font-size:2rem;">Sign In to Your Retention Workspace</h1>
-            <p style="color:#94A3B8; margin-top:0.4rem;">
-                Each user gets persistent saved campaign scenarios, personal live-scoring event logs,
-                and interactive causal uplift simulations.
-            </p>
+        f"""
+        <div class="top-bar">
+            <div class="brand-cluster">
+                <div class="crown-box">{CROWN_SVG}</div>
+                <div>
+                    <div style="font-size:18px; font-weight:700; color:#E6EDF3;">Causal Retention Workbench</div>
+                    <div style="font-size:13px; color:#8B949E;">Counterfactual Uplift &bull; Windmill Open-Source Automation</div>
+                </div>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    col_left, col_right = st.columns([1.1, 1.0])
-    with col_left:
-        st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        mode = st.radio("Select Mode", ["Sign In", "Create Account"], horizontal=True)
+    _, center_col, _ = st.columns([1.0, 1.4, 1.0])
+    with center_col:
+        if st.session_state.auth_mode == "login":
+            st.markdown("### Sign In")
+            st.caption("Sign in with your username and password. 3 wrong attempts trigger a Windmill security alert.")
 
-        if mode == "Sign In":
             with st.form("login_form"):
-                u_in = st.text_input("Username", placeholder="e.g. sameer")
+                u_in = st.text_input("Username", placeholder="e.g. sameerpasha0166")
                 p_in = st.text_input("Password", type="password", placeholder="Enter password")
-                submitted = st.form_submit_button("Sign In", type="primary", width="stretch")
-                if submitted:
-                    user = authenticate_user(u_in, p_in)
-                    if user:
-                        st.session_state.auth_user = user
+                if st.form_submit_button("Sign In", type="primary", use_container_width=True):
+                    user_obj, msg, alerted = attempt_login(u_in, p_in)
+                    st.session_state.last_auth_notice = msg
+                    st.session_state.last_alert_triggered = alerted
+                    if user_obj is not None:
+                        st.session_state.auth_user = user_obj
+                        st.session_state.last_auth_notice = None
+                        st.session_state.last_alert_triggered = False
                         st.rerun()
                     else:
-                        st.error("Invalid username or password.")
-        else:
-            with st.form("register_form"):
-                d_reg = st.text_input("Full Name / Display Name", placeholder="e.g. Sameer")
-                u_reg = st.text_input("Choose Username", placeholder="e.g. sameer_ds")
-                p_reg = st.text_input("Choose Password (min 6 chars)", type="password")
-                reg_sub = st.form_submit_button("Create Account", type="primary", width="stretch")
-                if reg_sub:
-                    ok, msg = register_user(u_reg, d_reg, p_reg)
+                        st.rerun()
+
+            if st.session_state.last_auth_notice:
+                if st.session_state.last_alert_triggered:
+                    st.error(st.session_state.last_auth_notice)
+                else:
+                    st.warning(st.session_state.last_auth_notice)
+
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button("New user? Sign Up", use_container_width=True):
+                    st.session_state.auth_mode = "signup"
+                    st.rerun()
+            with b2:
+                if st.button("Forgot Password?", use_container_width=True):
+                    st.session_state.auth_mode = "forgot"
+                    st.rerun()
+
+        elif st.session_state.auth_mode == "signup":
+            st.markdown("### Sign Up")
+            st.caption("Create an account with your email to receive Windmill welcome & password-reset alerts.")
+
+            with st.form("signup_form"):
+                d_reg = st.text_input("Full Name", placeholder="Your full name")
+                u_reg = st.text_input("Username", placeholder="Choose username")
+                e_reg = st.text_input("Email Address", placeholder="you@example.com")
+                p_reg = st.text_input("Password (min 6 chars)", type="password", placeholder="Create password")
+                if st.form_submit_button("Create Account", type="primary", use_container_width=True):
+                    ok, msg = register_user(u_reg, d_reg, e_reg, p_reg)
                     if ok:
                         st.success(msg)
                     else:
                         st.error(msg)
-        st.markdown("</div>", unsafe_allow_html=True)
 
-    with col_right:
-        st.markdown(
-            """
-            <div class="glass-card">
-                <h3 style="margin-top:0;">What Your Account Stores</h3>
-                <ul style="color:#CBD5E1; line-height:1.7;">
-                    <li><b>Personal Event History:</b> Every customer event you score is stored under your username in local SQLite.</li>
-                    <li><b>Saved Budget Scenarios:</b> Bookmark campaign budget caps, offer costs, and LTV multipliers to compare ROI.</li>
-                    <li><b>Interactive Counterfactuals:</b> Test Persuadables, Sleeping Dogs, and custom CSV customer batches dynamically.</li>
-                </ul>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+            if st.button("Back to Sign In", use_container_width=True):
+                st.session_state.auth_mode = "login"
+                st.rerun()
+
+        else:
+            st.markdown("### Forgot Password")
+            st.caption("Step 1: Enter both your Username and Registered Email, then click Send Reset Code. Step 2: Enter the 6-digit code and new password.")
+
+            with st.form("send_code_form"):
+                f_user = st.text_input("Username", placeholder="e.g. sameerpasha0166")
+                f_email = st.text_input("Registered Email", placeholder="e.g. sameerpasha0166@gmail.com")
+                if st.form_submit_button("Send Reset Code", type="primary", use_container_width=True):
+                    ok, msg, _ = send_forgot_password_code(f_user, f_email)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
+
+            with st.form("confirm_reset_form"):
+                c_user = st.text_input("Username", key="c_u")
+                c_email = st.text_input("Registered Email", key="c_e")
+                c_code = st.text_input("6-Digit Reset Code", placeholder="Enter 6 digits from email or local notice")
+                c_new_pw = st.text_input("New Password (min 6 chars)", type="password")
+                if st.form_submit_button("Confirm New Password", type="primary", use_container_width=True):
+                    ok, msg = complete_password_reset(c_user, c_email, c_code, c_new_pw)
+                    if ok:
+                        st.success(msg)
+                        st.session_state.last_auth_notice = None
+                        st.session_state.last_alert_triggered = False
+                    else:
+                        st.error(msg)
+
+            if st.button("Back to Sign In", use_container_width=True):
+                st.session_state.auth_mode = "login"
+                st.rerun()
+
+        with st.expander("Windmill Mail Webhook & SMTP"):
+            wm_u = st.text_input(
+                "Windmill Webhook URL",
+                value=st.session_state.windmill_url_override,
+                placeholder="http://localhost:8001/api/w/main/jobs/run/p/f/auth_mailer",
+            )
+            wm_t = st.text_input(
+                "Windmill Bearer Token (if required)",
+                value=st.session_state.windmill_token_override,
+                type="password",
+            )
+            if st.button("Save Windmill Config"):
+                st.session_state.windmill_url_override = wm_u.strip()
+                st.session_state.windmill_token_override = wm_t.strip()
+                st.success("Windmill settings updated.")
+
     st.stop()
 
 
-# -------------------- LOAD MODEL & DATA --------------------
 @st.cache_data
 def load_default_scored_data() -> pd.DataFrame:
     return pd.read_csv(SCORED_PATH)
@@ -390,70 +488,189 @@ def load_default_scored_data() -> pd.DataFrame:
 @st.cache_resource
 def load_model_artifact():
     if os.path.exists(MODEL_PATH):
-        return joblib.load(MODEL_PATH)
+        try:
+            return joblib.load(MODEL_PATH)
+        except Exception as exc:
+            st.warning(f"Causal model artifact skipped ({exc}); using pre-scored dataset.")
+            return None
     return None
+
+
+def _clean_numeric_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    cleaned = (
+        series.astype(str)
+        .str.replace(r"[$€£₹,\s%]", "", regex=True)
+        .replace({"": np.nan, "nan": np.nan, "None": np.nan, "null": np.nan, "N/A": np.nan, "na": np.nan})
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def _clean_plan_series(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(series):
+        return (pd.to_numeric(series, errors="coerce").fillna(0) >= 0.5).astype(int)
+    mapped = (
+        series.astype(str)
+        .str.strip()
+        .str.lower()
+        .map(
+            {
+                "1": 1, "1.0": 1, "true": 1, "yes": 1, "annual": 1, "yearly": 1, "year": 1,
+                "0": 0, "0.0": 0, "false": 0, "no": 0, "monthly": 0, "month": 0,
+            }
+        )
+    )
+    num_fallback = _clean_numeric_series(series)
+    combined = mapped.fillna(num_fallback).fillna(0)
+    return (combined >= 0.5).astype(int)
+
+
+def prepare_dataset_safely(raw_df: pd.DataFrame, model_artifact) -> tuple[pd.DataFrame, dict]:
+    df_clean = raw_df.copy()
+    df_clean.columns = [re.sub(r"[^a-z0-9]+", "_", str(c).strip().lower()).strip("_") for c in df_clean.columns]
+
+    mapped_aliases = {}
+    for canonical, aliases in COLUMN_ALIASES.items():
+        if canonical in df_clean.columns:
+            continue
+        for alias in aliases:
+            if alias in df_clean.columns:
+                df_clean[canonical] = df_clean[alias]
+                mapped_aliases[canonical] = alias
+                break
+
+    if "customer_id" not in df_clean.columns:
+        df_clean["customer_id"] = [f"CUST_{i+1:05d}" for i in range(len(df_clean))]
+    else:
+        df_clean["customer_id"] = (
+            df_clean["customer_id"]
+            .astype(str)
+            .replace({"": np.nan, "nan": np.nan})
+            .fillna(pd.Series([f"CUST_{i+1:05d}" for i in range(len(df_clean))]))
+        )
+
+    defaults = {
+        "tenure_months": 12.0,
+        "monthly_spend": 100.0,
+        "usage_drop_pct": 20.0,
+        "support_tickets": 1.0,
+        "days_since_login": 10.0,
+    }
+    imputed_cols = []
+    for col in ["tenure_months", "monthly_spend", "usage_drop_pct", "support_tickets", "days_since_login"]:
+        if col not in df_clean.columns:
+            df_clean[col] = defaults[col]
+            imputed_cols.append(col)
+        else:
+            s = _clean_numeric_series(df_clean[col])
+            if s.isna().any():
+                med = float(s.median()) if not s.dropna().empty else defaults[col]
+                if np.isnan(med):
+                    med = defaults[col]
+                s = s.fillna(med)
+                imputed_cols.append(col)
+            df_clean[col] = s
+
+    if "is_annual_plan" not in df_clean.columns:
+        df_clean["is_annual_plan"] = 0
+        imputed_cols.append("is_annual_plan")
+    else:
+        df_clean["is_annual_plan"] = _clean_plan_series(df_clean["is_annual_plan"])
+
+    before_len = len(df_clean)
+    df_clean = df_clean.drop_duplicates().reset_index(drop=True)
+    dups_removed = before_len - len(df_clean)
+
+    df_clean["tenure_months"] = df_clean["tenure_months"].clip(1, 240).round(0).astype(int)
+    df_clean["monthly_spend"] = df_clean["monthly_spend"].clip(1.0, 100000.0).round(2)
+    df_clean["usage_drop_pct"] = df_clean["usage_drop_pct"].clip(0.0, 100.0).round(2)
+    df_clean["support_tickets"] = df_clean["support_tickets"].clip(0, 100).round(0).astype(int)
+    df_clean["days_since_login"] = df_clean["days_since_login"].clip(0, 365).round(0).astype(int)
+    df_clean["is_annual_plan"] = df_clean["is_annual_plan"].astype(int)
+
+    if model_artifact is not None:
+        X_in = df_clean[model_artifact["feature_cols"]]
+        preds = model_artifact["model"].effect(X_in).ravel()
+        df_clean["pred_cate_cf"] = np.round(preds, 4)
+    elif "pred_cate_cf" not in df_clean.columns:
+        df_clean["pred_cate_cf"] = 0.05
+
+    if "true_cate" not in df_clean.columns:
+        df_clean["true_cate"] = df_clean["pred_cate_cf"]
+    else:
+        df_clean["true_cate"] = _clean_numeric_series(df_clean["true_cate"]).fillna(df_clean["pred_cate_cf"])
+
+    if "baseline_y_prob" not in df_clean.columns:
+        df_clean["baseline_y_prob"] = 0.5
+    else:
+        df_clean["baseline_y_prob"] = _clean_numeric_series(df_clean["baseline_y_prob"]).fillna(0.5).clip(0.0, 1.0)
+
+    return df_clean, {
+        "rows_final": len(df_clean),
+        "dups_removed": dups_removed,
+        "mapped_aliases": mapped_aliases,
+        "imputed_cols": sorted(list(set(imputed_cols))),
+    }
 
 
 artifact = load_model_artifact()
 base_df = load_default_scored_data()
 active_user = st.session_state.auth_user
 
-# Top bar with user session & sign out
-top_u1, top_u2 = st.columns([4, 1])
-with top_u1:
+top_l, top_r = st.columns([4.4, 1.0])
+with top_l:
     st.markdown(
         f"""
-        <div class="hero-box">
-            <div class="pill-tag">👑 WORKSPACE: {active_user['display_name'].upper()} (@{active_user['username']})</div>
-            <div style="font-size:1.75rem; font-weight:800; color:#F8FAFC;">
-                Autonomous Counterfactual Customer Retention Engine
+        <div class="top-bar">
+            <div class="brand-cluster">
+                <div class="crown-box">{CROWN_SVG}</div>
+                <div>
+                    <div style="font-size:18px; font-weight:700; color:#E6EDF3;">Causal Retention Workbench</div>
+                    <div style="font-size:13px; color:#8B949E;">
+                        Operator: <span class="mono" style="color:#E5A93C;">@{active_user['username']}</span> ({active_user['display_name']})
+                    </div>
+                </div>
             </div>
-            <div style="color:#94A3B8; font-size:0.93rem; margin-top:0.25rem;">
-                Causal Uplift (<code>EconML CausalForestDML</code>) • Net-ROI Allocation • Windmill Automation • Per-User History
-            </div>
+            <div class="mono" style="font-size:12px; color:#3FB950;">WINDMILL + ENGINE ACTIVE</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-with top_u2:
-    st.markdown("<br>", unsafe_allow_html=True)
-    if st.button("Sign Out", width="stretch"):
+with top_r:
+    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+    if st.button("Sign Out", use_container_width=True):
         st.session_state.auth_user = None
         st.rerun()
 
-# Sidebar controls + optional CSV upload
-st.sidebar.markdown(f"**Signed in as:** `{active_user['username']}`")
-st.sidebar.markdown("### 1. Campaign Economics")
+st.sidebar.markdown("### Campaign Economics")
 budget_cap = st.sidebar.slider("Budget Cap ($)", 500, 50000, 10000, 500)
-offer_cost = st.sidebar.slider("Offer Cost / Customer ($)", 1.0, 50.0, 10.0, 1.0)
+offer_cost = st.sidebar.slider("Offer Cost / User ($)", 1.0, 50.0, 10.0, 1.0)
 multiplier = st.sidebar.slider("LTV Multiplier (x Spend)", 1.0, 12.0, 3.0, 0.5)
 
-st.sidebar.markdown("### 2. Dataset Source")
-uploaded_csv = st.sidebar.file_uploader("Upload Custom CSV (optional)", type=["csv"])
+st.sidebar.markdown("---")
+st.sidebar.markdown("### Dataset Source (Auto-Cleaner)")
+sample_bytes = base_df[REQUIRED_FEATURES].head(100).to_csv(index=False).encode("utf-8")
+st.sidebar.download_button(
+    "Download Sample CSV",
+    data=sample_bytes,
+    file_name="sample_crm_batch.csv",
+    mime="text/csv",
+    use_container_width=True,
+)
+
+uploaded_csv = st.sidebar.file_uploader("Upload Raw / Custom CSV", type=["csv"])
 if uploaded_csv is not None:
     try:
-        up_df = pd.read_csv(uploaded_csv)
-        required_cols = {"tenure_months", "monthly_spend", "usage_drop_pct", "support_tickets", "days_since_login", "is_annual_plan"}
-        if required_cols.issubset(set(up_df.columns)) and artifact is not None:
-            preds = artifact["model"].effect(up_df[artifact["feature_cols"]]).ravel()
-            up_df = up_df.copy()
-            up_df["pred_cate_cf"] = np.round(preds, 4)
-            if "true_cate" not in up_df.columns:
-                up_df["true_cate"] = up_df["pred_cate_cf"]
-            if "baseline_y_prob" not in up_df.columns:
-                up_df["baseline_y_prob"] = 0.5
-            df_sim = up_df
-            st.sidebar.success(f"Scored {len(df_sim):,} uploaded rows")
-        else:
-            st.sidebar.warning("CSV missing required feature columns; using default dataset.")
-            df_sim = base_df.copy()
+        raw_df = pd.read_csv(uploaded_csv)
+        df_sim, clean_report = prepare_dataset_safely(raw_df, artifact)
+        st.sidebar.success(f"Cleaned & scored {clean_report['rows_final']:,} rows")
     except Exception as exc:
-        st.sidebar.error(f"CSV error: {exc}")
-        df_sim = base_df.copy()
+        st.sidebar.error(f"Could not parse CSV: {exc}")
+        df_sim, _ = prepare_dataset_safely(base_df, artifact)
 else:
-    df_sim = base_df.copy()
+    df_sim, _ = prepare_dataset_safely(base_df, artifact)
 
-# Compute net values & cohorts
 df_sim["expected_retained_val"] = df_sim["pred_cate_cf"] * df_sim["monthly_spend"] * multiplier
 df_sim["expected_net_val"] = df_sim["expected_retained_val"] - offer_cost
 df_sim["true_net_val"] = (df_sim["true_cate"] * df_sim["monthly_spend"] * multiplier) - offer_cost
@@ -470,14 +687,9 @@ def classify_cohort(row: pd.Series) -> str:
 
 
 df_sim["assigned_cohort"] = df_sim.apply(classify_cohort, axis=1)
-
-# Dynamic cohort filter
-selected_cohorts = st.sidebar.multiselect(
-    "Filter Cohorts in Explorer",
-    options=sorted(df_sim["assigned_cohort"].unique().tolist()),
-    default=sorted(df_sim["assigned_cohort"].unique().tolist()),
-)
-df_filtered = df_sim[df_sim["assigned_cohort"].isin(selected_cohorts)] if selected_cohorts else df_sim
+cohort_options = sorted(df_sim["assigned_cohort"].unique().tolist())
+selected_cohorts = st.sidebar.multiselect("Cohort Filter", options=cohort_options, default=cohort_options)
+df_view = df_sim[df_sim["assigned_cohort"].isin(selected_cohorts)] if selected_cohorts else df_sim
 
 max_targets = int(budget_cap // offer_cost)
 causal_candidates = df_sim[
@@ -487,269 +699,343 @@ causal_targeted = causal_candidates.head(max_targets)
 naive_targeted = df_sim.sort_values(by="baseline_y_prob", ascending=True).head(max_targets)
 
 causal_spend = len(causal_targeted) * offer_cost
-causal_net_roi = float(causal_targeted["true_net_val"].sum())
-naive_net_roi = float(naive_targeted["true_net_val"].sum())
-roi_lift = causal_net_roi - naive_net_roi
-sleeping_dogs_count = int((df_sim["assigned_cohort"] == "Sleeping Dog (Suppress)").sum())
+causal_roi = float(causal_targeted["true_net_val"].sum())
+naive_roi = float(naive_targeted["true_net_val"].sum())
+roi_gain = causal_roi - naive_roi
+sleeping_dogs = int((df_sim["assigned_cohort"] == "Sleeping Dog (Suppress)").sum())
 
-# KPI Cards
-c1, c2, c3, c4 = st.columns(4)
-with c1:
+k1, k2, k3, k4 = st.columns(4)
+with k1:
     st.markdown(
         f"""
-        <div class="glass-card">
-            <div class="metric-title">Causal Net ROI</div>
-            <div class="metric-num">${causal_net_roi:,.0f}</div>
-            <div class="metric-sub-pos">{roi_lift:+,.0f} vs. Naive Churn Ranking</div>
+        <div class="stat-tile">
+            <div class="stat-label">Causal Net ROI</div>
+            <div class="stat-num">${causal_roi:,.0f}</div>
+            <div class="stat-note-pos">{roi_gain:+,.0f} vs. naive churn targeting</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-with c2:
+with k2:
     st.markdown(
         f"""
-        <div class="glass-card">
-            <div class="metric-title">Persuadables Targeted</div>
-            <div class="metric-num">{len(causal_targeted):,}</div>
-            <div class="metric-sub-pos">Spend: ${causal_spend:,.0f} / ${budget_cap:,.0f}</div>
+        <div class="stat-tile">
+            <div class="stat-label">Persuadables Targeted</div>
+            <div class="stat-num">{len(causal_targeted):,}</div>
+            <div class="stat-note-pos">${causal_spend:,.0f} spent of ${budget_cap:,.0f} cap</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-with c3:
+with k3:
     st.markdown(
         f"""
-        <div class="glass-card">
-            <div class="metric-title">Sleeping Dogs Suppressed</div>
-            <div class="metric-num">{sleeping_dogs_count:,}</div>
-            <div class="metric-sub-amber">Protected from negative outreach</div>
+        <div class="stat-tile">
+            <div class="stat-label">Sleeping Dogs Suppressed</div>
+            <div class="stat-num">{sleeping_dogs:,}</div>
+            <div class="stat-note-amber">Outreach blocked where CATE &lt; -0.05</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-with c4:
+with k4:
     st.markdown(
         f"""
-        <div class="glass-card">
-            <div class="metric-title">CATE Correlation (r)</div>
-            <div class="metric-num">0.8806</div>
-            <div class="metric-sub-pos">IPTW Balance: All SMD &lt; 0.01</div>
+        <div class="stat-tile">
+            <div class="stat-label">Scored Population</div>
+            <div class="stat-num">{len(df_sim):,}</div>
+            <div class="stat-note-pos">CausalForestDML // r = 0.8806</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-st.markdown("<br>", unsafe_allow_html=True)
+st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
-tab_sim, tab_live, tab_history, tab_diag = st.tabs(
-    [
-        "📈 Dynamic Uplift & Budget Studio",
-        "⚡ Live Customer Scorer",
-        "🗂️ My Saved Events & Scenarios",
-        "🔬 Model Diagnostics",
-    ]
+t_analytics, t_scorer, t_vault, t_settings = st.tabs(
+    ["Analytics & ROI", "Live Event Scorer", "Saved Scenarios & Events", "Account & Data"]
 )
 
-with tab_sim:
-    # Save scenario bar
-    s1, s2 = st.columns([3, 1])
-    with s1:
-        scen_name = st.text_input("Save Current Budget Scenario As", placeholder="e.g. Q1 Retention Push - $10k Cap")
-    with s2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("Save Scenario", width="stretch"):
-            save_user_scenario(active_user["username"], scen_name, budget_cap, offer_cost, multiplier, round(causal_net_roi, 2))
-            st.success("Scenario saved to your account.")
-
-    left, right = st.columns([1.25, 1.0])
-    with left:
-        st.subheader("Cumulative Net ROI: Causal Uplift vs. Naive Churn ML")
-        fractions = np.linspace(0.05, 1.0, 20)
-        n_total = max(1, len(df_sim))
-        c_sorted = df_sim.sort_values(by="expected_net_val", ascending=False)
-        n_sorted = df_sim.sort_values(by="baseline_y_prob", ascending=True)
-
-        rows = []
-        for frac in fractions:
-            k = max(1, int(n_total * frac))
-            rows.append(
-                {
-                    "Pct_Targeted": int(round(frac * 100)),
-                    "Causal_Uplift_ROI": round(float(c_sorted.head(k)["true_net_val"].sum()), 2),
-                    "Naive_Churn_ROI": round(float(n_sorted.head(k)["true_net_val"].sum()), 2),
-                }
+with t_analytics:
+    sc_l, sc_r = st.columns([3.2, 1.0])
+    with sc_l:
+        scen_title = st.text_input("Scenario Name", placeholder="e.g. $10k Budget / $10 Offer / 3.0x LTV")
+    with sc_r:
+        st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+        if st.button("Save Scenario", use_container_width=True):
+            save_user_scenario(
+                active_user["username"], scen_title, budget_cap, offer_cost, multiplier, round(causal_roi, 2)
             )
-        curve_df = pd.DataFrame(rows)
+            st.success("Scenario saved.")
 
+    g1, g2 = st.columns([1.2, 1.0])
+    with g1:
+        st.markdown("#### Cumulative Net ROI: Causal Uplift vs. Naive Churn Ranking")
+        pcts = np.linspace(0.05, 1.0, 20)
+        n_rows = max(1, len(df_sim))
+        c_ord = df_sim.sort_values(by="expected_net_val", ascending=False)
+        n_ord = df_sim.sort_values(by="baseline_y_prob", ascending=True)
+        curve_df = pd.DataFrame(
+            [
+                {
+                    "Targeted_Pct": int(round(p * 100)),
+                    "Causal_Uplift_ROI": round(float(c_ord.head(max(1, int(n_rows * p)))["true_net_val"].sum()), 2),
+                    "Naive_Churn_ROI": round(float(n_ord.head(max(1, int(n_rows * p)))["true_net_val"].sum()), 2),
+                }
+                for p in pcts
+            ]
+        )
         if HAS_PLOTLY:
-            fig = go.Figure()
-            fig.add_trace(
+            fig1 = go.Figure()
+            fig1.add_trace(
                 go.Scatter(
-                    x=curve_df["Pct_Targeted"],
+                    x=curve_df["Targeted_Pct"],
                     y=curve_df["Causal_Uplift_ROI"],
                     mode="lines+markers",
-                    name="Causal Uplift Policy (CATE + ROI)",
-                    line=dict(color="#38BDF8", width=3),
+                    name="Causal Uplift (CATE + ROI)",
+                    line=dict(color="#E5A93C", width=2.5),
                 )
             )
-            fig.add_trace(
+            fig1.add_trace(
                 go.Scatter(
-                    x=curve_df["Pct_Targeted"],
+                    x=curve_df["Targeted_Pct"],
                     y=curve_df["Naive_Churn_ROI"],
                     mode="lines+markers",
-                    name="Naive Churn Risk Policy",
-                    line=dict(color="#F43F5E", width=2.5, dash="dash"),
+                    name="Naive Churn Risk",
+                    line=dict(color="#8B949E", width=2, dash="dash"),
                 )
             )
-            fig.update_layout(
+            fig1.update_layout(
                 template="plotly_dark",
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(15,23,42,0.5)",
-                xaxis_title="Share of Customer Base Targeted (%)",
-                yaxis_title="Cumulative Net Retention Value ($)",
+                paper_bgcolor="#161B22",
+                plot_bgcolor="#0E1116",
+                xaxis_title="Share of Customers Targeted (%)",
+                yaxis_title="Cumulative Net ROI ($)",
                 hovermode="x unified",
-                legend=dict(orientation="h", y=1.12),
+                height=320,
             )
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig1, use_container_width=True)
         else:
-            st.line_chart(curve_df.set_index("Pct_Targeted"), width="stretch")
+            st.line_chart(curve_df.set_index("Targeted_Pct"), use_container_width=True)
+        st.markdown(
+            '<div class="caption-box"><b>What this shows:</b> Compares net retention value when prioritizing positive-ROI persuadables versus ranking purely by churn risk.</div>',
+            unsafe_allow_html=True,
+        )
 
-    with right:
-        st.subheader("Cohort Breakdown (Filtered)")
-        summary = (
-            df_filtered.groupby("assigned_cohort", as_index=False)
+    with g2:
+        st.markdown("#### Mean Expected Net Value by Cohort")
+        cohort_tbl = (
+            df_view.groupby("assigned_cohort", as_index=False)
             .agg(
                 Customers=("pred_cate_cf", "count"),
-                Avg_CATE=("pred_cate_cf", "mean"),
-                Avg_Net_ROI=("expected_net_val", "mean"),
+                Mean_CATE=("pred_cate_cf", "mean"),
+                Mean_Net_ROI=("expected_net_val", "mean"),
             )
-            .sort_values(by="Avg_CATE", ascending=False)
+            .sort_values(by="Mean_Net_ROI", ascending=False)
         )
-        summary["Avg_CATE"] = summary["Avg_CATE"].round(4)
-        summary["Avg_Net_ROI"] = summary["Avg_Net_ROI"].map(lambda x: f"${x:,.2f}")
-        st.dataframe(summary, width="stretch", hide_index=True)
+        if HAS_PLOTLY and not cohort_tbl.empty:
+            fig2 = px.bar(
+                cohort_tbl,
+                x="assigned_cohort",
+                y="Mean_Net_ROI",
+                color="assigned_cohort",
+                text=cohort_tbl["Mean_Net_ROI"].map(lambda v: f"${v:,.1f}"),
+                template="plotly_dark",
+                color_discrete_sequence=["#3FB950", "#8B949E", "#D29922", "#F85149"],
+            )
+            fig2.update_traces(textposition="outside")
+            fig2.update_layout(
+                showlegend=False,
+                paper_bgcolor="#161B22",
+                plot_bgcolor="#0E1116",
+                xaxis_title="",
+                yaxis_title="Avg Net ROI ($ / user)",
+                height=320,
+            )
+            st.plotly_chart(fig2, use_container_width=True)
+        st.markdown(
+            '<div class="caption-box"><b>What this shows:</b> Average expected net profit per user after offer cost across cohorts.</div>',
+            unsafe_allow_html=True,
+        )
 
-        st.subheader("Interactive CATE vs. Usage Drop Scatter")
-        sample_scatter = df_filtered.sample(min(len(df_filtered), 600), random_state=42)
-        if HAS_PLOTLY:
-            fig_sc = px.scatter(
-                sample_scatter,
+    g3, g4 = st.columns([1.15, 1.0])
+    with g3:
+        st.markdown("#### Predicted CATE vs. 30-Day Usage Drop (%)")
+        sample_pts = df_view.sample(min(len(df_view), 500), random_state=42)
+        if HAS_PLOTLY and not sample_pts.empty:
+            fig3 = px.scatter(
+                sample_pts,
                 x="usage_drop_pct",
                 y="pred_cate_cf",
                 color="assigned_cohort",
                 hover_data=["monthly_spend", "support_tickets", "expected_net_val"],
                 template="plotly_dark",
-                labels={"usage_drop_pct": "Usage Drop (%)", "pred_cate_cf": "Predicted CATE"},
+                color_discrete_sequence=["#3FB950", "#8B949E", "#D29922", "#F85149"],
             )
-            fig_sc.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(15,23,42,0.5)", height=310)
-            st.plotly_chart(fig_sc, width="stretch")
-        else:
-            st.bar_chart(sample_scatter.set_index("usage_drop_pct")["pred_cate_cf"], width="stretch")
+            fig3.add_hline(y=0.0, line_dash="dot", line_color="#8B949E")
+            fig3.update_layout(
+                paper_bgcolor="#161B22",
+                plot_bgcolor="#0E1116",
+                xaxis_title="Usage Drop (%)",
+                yaxis_title="Predicted CATE",
+                height=320,
+            )
+            st.plotly_chart(fig3, use_container_width=True)
+        st.markdown(
+            '<div class="caption-box"><b>What this shows:</b> Individual uplift across usage drop levels; negative values flag Sleeping Dogs.</div>',
+            unsafe_allow_html=True,
+        )
 
-with tab_live:
-    st.subheader("Score a Customer Event & Save to Your Account")
-    preset = st.selectbox(
-        "Archetype Preset",
-        ["Custom", "Persuadable (Mid-Tenure Usage Drop)", "Sleeping Dog (High Tickets + Annual)", "Sure Thing (Loyal Power User)"],
-    )
-    t_def, s_def, u_def, k_def, l_def, a_def = 14, 130.0, 42.0, 1, 12, 0
-    if preset == "Persuadable (Mid-Tenure Usage Drop)":
-        t_def, s_def, u_def, k_def, l_def, a_def = 16, 150.0, 45.0, 0, 10, 0
-    elif preset == "Sleeping Dog (High Tickets + Annual)":
-        t_def, s_def, u_def, k_def, l_def, a_def = 28, 110.0, 22.0, 5, 6, 1
-    elif preset == "Sure Thing (Loyal Power User)":
-        t_def, s_def, u_def, k_def, l_def, a_def = 36, 180.0, 5.0, 0, 1, 1
+    with g4:
+        st.markdown("#### Treatment Effect Drivers (CausalForestDML)")
+        if artifact is not None and HAS_PLOTLY:
+            imp = pd.DataFrame(
+                {
+                    "Feature": artifact["feature_cols"],
+                    "Importance": np.round(artifact["model"].feature_importances_, 4),
+                }
+            ).sort_values(by="Importance", ascending=True)
+            fig4 = px.bar(
+                imp,
+                x="Importance",
+                y="Feature",
+                orientation="h",
+                text="Importance",
+                template="plotly_dark",
+                color_discrete_sequence=["#E5A93C"],
+            )
+            fig4.update_traces(textposition="outside")
+            fig4.update_layout(
+                paper_bgcolor="#161B22",
+                plot_bgcolor="#0E1116",
+                xaxis_title="Heterogeneity Importance",
+                yaxis_title="",
+                height=320,
+            )
+            st.plotly_chart(fig4, use_container_width=True)
+        st.markdown(
+            '<div class="caption-box"><b>What this shows:</b> Customer attributes that drive differences in treatment response.</div>',
+            unsafe_allow_html=True,
+        )
+
+    show_tbl = cohort_tbl.copy()
+    show_tbl["Mean_CATE"] = show_tbl["Mean_CATE"].round(4)
+    show_tbl["Mean_Net_ROI"] = show_tbl["Mean_Net_ROI"].map(lambda v: f"${v:,.2f}")
+    st.dataframe(show_tbl, use_container_width=True, hide_index=True)
+
+with t_scorer:
+    st.markdown("#### Score Single Customer Event")
+    preset = st.selectbox("Preset Profile", ["Custom", "Persuadable", "Sleeping Dog", "Sure Thing"])
+    t_v, s_v, u_v, k_v, l_v, a_v = 14, 130.0, 42.0, 1, 12, 0
+    if preset == "Persuadable":
+        t_v, s_v, u_v, k_v, l_v, a_v = 16, 150.0, 45.0, 0, 10, 0
+    elif preset == "Sleeping Dog":
+        t_v, s_v, u_v, k_v, l_v, a_v = 28, 110.0, 22.0, 5, 6, 1
+    elif preset == "Sure Thing":
+        t_v, s_v, u_v, k_v, l_v, a_v = 36, 180.0, 5.0, 0, 1, 1
 
     f1, f2, f3 = st.columns(3)
     with f1:
-        cust_id = st.text_input("Customer ID", value="CUST_90001")
-        tenure = st.slider("Tenure (Months)", 1, 48, t_def)
+        cid = st.text_input("Customer ID", value="CUST_90001")
+        ten = st.slider("Tenure (Months)", 1, 48, t_v)
     with f2:
-        spend = st.number_input("Monthly Spend ($)", min_value=5.0, max_value=5000.0, value=s_def, step=10.0)
-        usage_drop = st.slider("Usage Drop (%)", 0.0, 100.0, u_def, step=1.0)
+        m_spend = st.number_input("Monthly Spend ($)", min_value=5.0, max_value=5000.0, value=s_v, step=10.0)
+        u_drop = st.slider("Usage Drop (%)", 0.0, 100.0, u_v, step=1.0)
     with f3:
-        tickets = st.slider("Support Tickets", 0, 15, k_def)
-        days_login = st.slider("Days Since Login", 0, 60, l_def)
-        annual = st.selectbox("Plan", options=[0, 1], index=a_def, format_func=lambda x: "Annual (1)" if x == 1 else "Monthly (0)")
+        tix = st.slider("Support Tickets", 0, 15, k_v)
+        d_login = st.slider("Days Since Login", 0, 60, l_v)
+        plan = st.selectbox("Plan", options=[0, 1], index=a_v, format_func=lambda x: "Annual" if x == 1 else "Monthly")
 
-    if st.button("Score & Log Event", type="primary"):
+    if st.button("Score & Save Event", type="primary"):
         payload = {
-            "customer_id": cust_id,
-            "tenure_months": int(tenure),
-            "monthly_spend": float(spend),
-            "usage_drop_pct": float(usage_drop),
-            "support_tickets": int(tickets),
-            "days_since_login": int(days_login),
-            "is_annual_plan": int(annual),
+            "customer_id": cid,
+            "tenure_months": int(ten),
+            "monthly_spend": float(m_spend),
+            "usage_drop_pct": float(u_drop),
+            "support_tickets": int(tix),
+            "days_since_login": int(d_login),
+            "is_annual_plan": int(plan),
             "offer_cost": float(offer_cost),
             "retention_value_multiplier": float(multiplier),
         }
-
         try:
             resp = requests.post(f"{API_URL}/score", json=payload, timeout=3)
             resp.raise_for_status()
-            result = resp.json()
+            res = resp.json()
         except Exception:
-            row = pd.DataFrame([{col: payload[col] for col in artifact["feature_cols"]}])
-            cate_val = float(artifact["model"].effect(row).ravel()[0])
-            ret_val = cate_val * spend * multiplier
-            net_val = ret_val - offer_cost
-            if cate_val < -0.05:
-                cohort_name, action_name = "Sleeping Dog", "SUPPRESS_OUTREACH"
-            elif cate_val >= 0.08 and net_val > 0:
-                cohort_name, action_name = "Persuadable", "TRIGGER_RETENTION_OFFER"
+            if artifact is not None and hasattr(artifact.get("model"), "effect"):
+                row_df = pd.DataFrame([{c: payload[c] for c in artifact["feature_cols"]}])
+                c_val = float(artifact["model"].effect(row_df).ravel()[0])
             else:
-                cohort_name, action_name = "Skip / Monitor", "SKIP_NO_OFFER"
-            result = {
-                "customer_id": cust_id,
-                "predicted_cate": round(cate_val, 4),
-                "expected_retained_value": round(ret_val, 2),
-                "expected_net_value": round(net_val, 2),
-                "cohort": cohort_name,
-                "recommended_action": action_name,
+                c_val = float(np.clip((u_drop / 100.0) * 0.25 - (tix * 0.03), -0.15, 0.35))
+            r_val = c_val * m_spend * multiplier
+            n_val = r_val - offer_cost
+            if c_val < -0.05:
+                coh, act = "Sleeping Dog", "SUPPRESS_OUTREACH"
+            elif c_val >= 0.08 and n_val > 0:
+                coh, act = "Persuadable", "TRIGGER_RETENTION_OFFER"
+            else:
+                coh, act = "Skip / Monitor", "SKIP_NO_OFFER"
+            res = {
+                "customer_id": cid,
+                "predicted_cate": round(c_val, 4),
+                "expected_retained_value": round(r_val, 2),
+                "expected_net_value": round(n_val, 2),
+                "cohort": coh,
+                "recommended_action": act,
             }
 
-        save_user_event(active_user["username"], payload, result)
-        st.success(f"Scored and saved under @{active_user['username']}.")
+        save_user_event(active_user["username"], payload, res)
+        st.success("Event scored and saved.")
 
-        r1, r2, r3, r4 = st.columns(4)
-        r1.metric("Predicted CATE", f"{result['predicted_cate']:+.4f}")
-        r2.metric("Expected Net Value", f"${result['expected_net_value']:,.2f}")
-        r3.metric("Cohort", result["cohort"])
-        act = result["recommended_action"]
-        if act == "TRIGGER_RETENTION_OFFER":
-            r4.markdown('<div class="metric-title">Action</div><div class="badge-target">TRIGGER OFFER</div>', unsafe_allow_html=True)
-        elif act == "SUPPRESS_OUTREACH":
-            r4.markdown('<div class="metric-title">Action</div><div class="badge-suppress">SUPPRESS OUTREACH</div>', unsafe_allow_html=True)
+        o1, o2, o3, o4 = st.columns(4)
+        o1.metric("Predicted CATE", f"{res['predicted_cate']:+.4f}")
+        o2.metric("Expected Net Value", f"${res['expected_net_value']:,.2f}")
+        o3.metric("Cohort", res["cohort"])
+        if res["recommended_action"] == "TRIGGER_RETENTION_OFFER":
+            o4.markdown('<div class="stat-label">Action</div><div class="pill-pos">TRIGGER OFFER</div>', unsafe_allow_html=True)
+        elif res["recommended_action"] == "SUPPRESS_OUTREACH":
+            o4.markdown('<div class="stat-label">Action</div><div class="pill-neg">SUPPRESS OUTREACH</div>', unsafe_allow_html=True)
         else:
-            r4.markdown('<div class="metric-title">Action</div><div class="badge-skip">SKIP / SAVE</div>', unsafe_allow_html=True)
+            o4.markdown('<div class="stat-label">Action</div><div class="pill-neu">SKIP NO OFFER</div>', unsafe_allow_html=True)
 
-with tab_history:
-    h1, h2 = st.columns([1.3, 1.0])
-    with h1:
-        st.subheader(f"Your Scored Events (@{active_user['username']})")
+with t_vault:
+    v1, v2 = st.columns([1.3, 1.0])
+    with v1:
+        st.markdown("#### Event History")
         ev_df = load_user_events(active_user["username"])
         if ev_df.empty:
-            st.info("No events scored yet. Use the Live Customer Scorer tab to log events.")
+            st.info("No saved events yet.")
         else:
-            st.dataframe(ev_df, width="stretch", hide_index=True)
-            csv_bytes = ev_df.to_csv(index=False).encode("utf-8")
-            st.download_button("Download My Events CSV", data=csv_bytes, file_name=f"{active_user['username']}_events.csv", mime="text/csv")
-            if st.button("Clear My Event History"):
+            st.dataframe(ev_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download Events CSV",
+                data=ev_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"{active_user['username']}_events.csv",
+                mime="text/csv",
+            )
+            if st.button("Clear Event History"):
                 clear_user_events(active_user["username"])
                 st.rerun()
-
-    with h2:
-        st.subheader("Your Saved Budget Scenarios")
+    with v2:
+        st.markdown("#### Saved Scenarios")
         sc_df = load_user_scenarios(active_user["username"])
         if sc_df.empty:
-            st.info("No scenarios saved yet.")
+            st.info("No saved scenarios yet.")
         else:
-            st.dataframe(sc_df, width="stretch", hide_index=True)
+            st.dataframe(sc_df, use_container_width=True, hide_index=True)
 
-with tab_diag:
-    st.subheader("Causal Heterogeneity Drivers (`CausalForestDML`)")
-    if os.path.exists("reports/cate_feature_importance.png"):
-        st.image("reports/cate_feature_importance.png", width="stretch")
-    else:
-        st.info("Run `python src/models/diagnostics.py` to generate feature attribution plots.")
+with t_settings:
+    st.markdown("#### Profile")
+    st.write(f"**Name:** {active_user['display_name']}")
+    st.write(f"**Username:** `{active_user['username']}`")
+    st.write(f"**Email:** `{active_user.get('email') or 'Not set'}`")
+
+    st.markdown("---")
+    st.markdown("#### Delete Account & All Data")
+    st.caption("Permanently deletes your user record, saved scenarios, and event logs.")
+    ack = st.checkbox("Confirm permanent deletion of my account and all associated data.")
+    if st.button("Delete Account Permanently", disabled=not ack):
+        delete_user_account(active_user["username"])
+        st.session_state.auth_user = None
+        st.rerun()

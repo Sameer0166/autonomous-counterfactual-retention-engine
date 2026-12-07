@@ -1,9 +1,7 @@
-venv/
-.venv/
+.env
+.streamlit/secrets.toml
+data/app_users.db
+data/security_alerts.log
 __pycache__/
 *.pyc
-.env
-data/raw/*
-!data/raw/.gitkeep
-models/*.pkl
-models/*.joblib
+.venv/
