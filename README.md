@@ -31,8 +31,8 @@ The **Autonomous Counterfactual Customer Retention Engine** reformulates retenti
 3. **Resilient Data Ingestion & Schema Normalization Pipeline:**
    - Includes a deterministic preprocessing layer (`prepare_dataset_safely`) capable of ingesting heterogeneous external CRM exports via alias resolution, currency/percentage sanitization, median imputation, deduplication, and domain boundary clipping.
 4. **Full-Stack Production Deployment & Event Automation:**
-   - Multi-user authentication system with salted PBKDF2-HMAC-SHA256 credential hashing, account lockout tracking, time-bound 6-digit password reset workflows, and transactional email notifications via Windmill webhooks and direct TLS SMTP.
-   - Centralized data access layer (`app/db_store.py`) supporting cloud PostgreSQL (Supabase Session Pooler) with seamless local SQLite fallback.
+   - Multi-user authentication with Argon2id password hashing, login lockout, expiring sessions, Admin / Analyst / Viewer roles, per-user data isolation, and emailed one-time password reset codes (see [Security](#security)).
+   - Centralized data access layer (`app/db_store.py`) with pooled PostgreSQL (Supabase Session Pooler) connections, and a temporary local SQLite fallback when the cloud database is unreachable.
 
 ---
 
@@ -83,36 +83,61 @@ Given total campaign budget $B$, the policy selects the subset $\mathcal{S}^* \s
 ```text
 autonomous-counterfactual-retention-engine/
 ├── app/
-│   ├── dashboard.py                  # Full-stack Streamlit UI, auth flow, simulator & visual analytics
-│   └── db_store.py                   # PostgreSQL / SQLite persistence layer, PBKDF2 auth & SMTP mailer
-├── automation/
-│   ├── __init__.py
-│   └── windmill_auth_mailer.py       # Event-driven transactional email handler for Windmill workflows
-├── data/
-│   └── processed/
-│       └── scored_crm_test.csv       # Held-out evaluation cohort with baseline probabilities & CATE scores
-├── models/
-│   └── causal_forest_crm.joblib      # Serialized CausalForestDML model & feature schema
-├── reports/                          # Covariate balance diagnostics (SMD/IPTW) & uplift evaluation outputs
+│   ├── dashboard.py                  # Streamlit UI, simulator and visual analytics
+│   ├── auth.py                       # Registration, login, lockout, sessions, password reset
+│   ├── security.py                   # Hashing, validation, roles, SSRF and CSV-injection guards
+│   ├── db_store.py                   # PostgreSQL / SQLite data access, owner-scoped queries
+│   ├── admin.py                      # Admin-only operations (role checked server-side)
+│   ├── backup.py                     # Encrypted backups with rotation
+│   ├── data_prep.py                  # Upload validation and cleaning
+│   ├── mailer.py                     # SMTP / webhook email
+│   ├── config.py                     # Settings from environment or Streamlit secrets
+│   └── logging_utils.py              # Structured JSON logging
 ├── src/
-│   ├── automation/
-│   │   └── windmill_retention_flow.py# Automated retention trigger pipeline
-│   └── data/                         # Data generation and causal feature engineering modules
-├── tests/                            # Automated verification and regression test suite
-├── docker-compose.windmill.yml       # Local Windmill orchestration configuration
-├── requirements.txt                  # Production Python dependencies
-└── README.md                         # System documentation
+│   ├── api/main.py                   # FastAPI scoring service
+│   ├── automation/event_router.py    # Event routing with retry and dead-letter queue
+│   ├── data/prepare_data.py          # Dataset generation
+│   └── models/                       # Training and diagnostics
+├── automation/windmill_auth_mailer.py  # Windmill email script
+├── sql/supabase_rls.sql              # Optional Supabase row-level-security hardening
+├── data/processed/scored_crm_test.csv  # Held-out cohort with CATE scores
+├── models/causal_forest_crm.joblib   # Trained CausalForestDML artifact
+├── reports/                          # Diagnostics output
+├── tests/
+├── requirements.txt                  # Runtime dependencies
+└── requirements-dev.txt              # Test, audit and retraining tools
 ```
 
 ---
 
 ## Database Schema (PostgreSQL / SQLite)
 
-The persistence layer (`app/db_store.py`) automatically provisions three normalized relational tables upon initialization:
+Tables are created, and older ones upgraded in place, on first connection:
 
-- **`users`**: Stores `username`, `display_name`, `email`, salted `password_hash` (`PBKDF2-HMAC-SHA256`, 100,000 iterations), `failed_attempts`, time-expiring `reset_code`, and UTC creation timestamps.
-- **`user_events`**: Logs every live single-customer inference request with input covariates, `predicted_cate`, `expected_net_value`, assigned `cohort`, and `recommended_action` per authenticated operator.
-- **`user_scenarios`**: Persists user-defined economic simulations (`budget_cap`, `offer_cost`, `multiplier`, and realized `expected_roi`) for cross-session comparison and CSV export.
+- **`users`**: username, display name, email, Argon2id password hash, role, session version, hashed reset code.
+- **`user_events`** / **`user_scenarios`**: scored events and saved simulations, each owned by a `user_id`.
+- **`login_attempts`**: recent attempts used for lockout.
+- **`api_sessions`**: hashes of API session tokens and their expiry.
+
+---
+
+## Security
+
+| Area | Behaviour |
+| :--- | :--- |
+| Passwords | Argon2id; older PBKDF2 hashes are upgraded at the next successful login |
+| Lockout | 5 failed attempts per username within 15 minutes (20 per public IP) |
+| Sessions | UI: 30 minutes idle, 8 hours maximum. API: `HttpOnly`, `Secure`, `SameSite=Strict` cookie |
+| Roles | `admin`, `analyst`, `viewer`; checked against the database, not the browser |
+| Password reset | Emailed 6-digit code, 15-minute expiry, 5 guesses. Requires SMTP or a webhook |
+| Uploads | 5 MB, 50,000 rows, 100 columns; exports are protected against spreadsheet formulas |
+| Errors and logs | Generic messages to users; JSON logs server-side, without passwords or codes |
+
+**Admins:** register the account first, then put its username in `ADMIN_USERNAMES`. It is promoted at the next sign-in.
+
+**Known limits:** email addresses are not verified at sign-up, and someone who knows a username can lock it for 15 minutes by guessing.
+
+**Backups:** set `BACKUP_ENCRYPTION_KEY`, then run `python -m app.backup run` (also `verify`, `restore`). The app makes one daily while it is in use, but Streamlit Cloud's disk is temporary, so run backups from your own machine too, and never publish them.
 
 ---
 
@@ -120,36 +145,35 @@ The persistence layer (`app/db_store.py`) automatically provisions three normali
 
 ### 1. Clone and Install Dependencies
 ```bash
-git clone [https://github.com/Sameer0166/autonomous-counterfactual-retention-engine.git](https://github.com/Sameer0166/autonomous-counterfactual-retention-engine.git)
+git clone https://github.com/Sameer0166/autonomous-counterfactual-retention-engine.git
 cd autonomous-counterfactual-retention-engine
 pip install -r requirements.txt
 ```
 
 ### 2. Configure Runtime Secrets (Optional for Local SQLite Mode)
-When `DATABASE_URL` is unset, the workbench seamlessly initializes a local SQLite database at `data/app_users.db`. To connect to PostgreSQL and enable live SMTP email alerts:
-
-```bash
-export DATABASE_URL="postgresql://<user>:<password>@<host>:5432/postgres"
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="587"
-export SMTP_USER="your-email@gmail.com"
-export SMTP_PASS="your-16-char-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
+Without `DATABASE_URL` the app uses a local SQLite database at `data/app_users.db`. All settings are listed in `.env.example` (environment variables) and `.streamlit/secrets.toml.example` (Streamlit Cloud).
 
 ### 3. Launch the Workbench
 ```bash
 streamlit run app/dashboard.py
 ```
 
+Optional scoring API (`/score` needs `SCORING_API_KEY`, at least 24 characters, sent as `X-API-Key`, or a signed-in session):
+```bash
+uvicorn src.api.main:app --port 8000
+```
+
 ---
 
 ## Verification & Testing
 
-Run the automated test suite to validate causal scoring logic, cohort stratification rules, schema auto-cleaning, and database persistence:
+Run the tests and security checks:
 
 ```bash
-pytest -v
+pip install -r requirements-dev.txt
+python -m pytest -v
+bandit -r app src automation
+pip-audit -r requirements.txt
 ```
 
 ---

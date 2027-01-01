@@ -5,3 +5,16 @@ backgroundColor = "#0F172A"
 secondaryBackgroundColor = "#1E293B"
 textColor = "#F8FAFC"
 font = "sans serif"
+
+[client]
+# "none" hides exception messages and tracebacks. (The older value `false` still shows tracebacks.)
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[server]
+enableXsrfProtection = true
+enableCORS = true
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false

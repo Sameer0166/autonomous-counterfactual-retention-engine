@@ -2,12 +2,17 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
+
 import pandas as pd
 import requests
 
+from app.security import is_allowed_api_url, sanitize_for_export
+
+_ROOT = Path(__file__).resolve().parents[2]
 API_URL = os.getenv("SCORING_API_URL", "http://127.0.0.1:8000")
-DECISION_LOG_PATH = "data/processed/decision_logs.csv"
-DLQ_PATH = "data/processed/dlq_events.jsonl"
+DECISION_LOG_PATH = str(_ROOT / "data" / "processed" / "decision_logs.csv")
+DLQ_PATH = str(_ROOT / "data" / "processed" / "dlq_events.jsonl")
 
 
 def write_dlq(event: dict, reason: str, attempts: int) -> None:
@@ -24,17 +29,23 @@ def write_dlq(event: dict, reason: str, attempts: int) -> None:
 
 def append_decision_log(row: dict) -> None:
     os.makedirs(os.path.dirname(DECISION_LOG_PATH), exist_ok=True)
-    df_row = pd.DataFrame([row])
+    df_row = sanitize_for_export(pd.DataFrame([row]))
     header = not os.path.exists(DECISION_LOG_PATH)
     df_row.to_csv(DECISION_LOG_PATH, mode="a", index=False, header=header)
 
 
-def process_event(event: dict, max_retries: int = 3, base_backoff: float = 0.5) -> dict:
+def process_event(event: dict, max_retries: int = 3, base_backoff: float = 0.5, dead_letter: bool = True) -> dict:
     """Score a customer event with retry on transient failures and DLQ fallback on failure."""
+    if not is_allowed_api_url(API_URL):
+        raise ValueError("SCORING_API_URL must use https (plain http is allowed for localhost only).")
+    headers = {"X-API-Key": os.getenv("SCORING_API_KEY", "")}
     last_error = ""
+    attempt = 0
     for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.post(f"{API_URL}/score", json=event, timeout=5)
+            resp = requests.post(
+                f"{API_URL}/score", json=event, headers=headers, timeout=5, allow_redirects=False
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 log_entry = {
@@ -60,7 +71,8 @@ def process_event(event: dict, max_retries: int = 3, base_backoff: float = 0.5) 
         if attempt < max_retries:
             time.sleep(base_backoff * (2 ** (attempt - 1)))
 
-    write_dlq(event=event, reason=last_error, attempts=max_retries)
+    if dead_letter:
+        write_dlq(event=event, reason=last_error, attempts=attempt)
     return {
         "customer_id": event.get("customer_id", "UNKNOWN"),
         "status": "DLQ",
@@ -68,34 +80,41 @@ def process_event(event: dict, max_retries: int = 3, base_backoff: float = 0.5) 
     }
 
 
-def replay_dlq() -> None:
-    """Retry any events currently sitting in the Dead-Letter Queue."""
+def _dlq_lines() -> list[str]:
     if not os.path.exists(DLQ_PATH):
-        print("No DLQ file found.")
-        return
-
+        return []
     with open(DLQ_PATH, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f if line.strip()]
+        return [line.strip() for line in f if line.strip()]
 
+
+def dlq_size() -> int:
+    return len(_dlq_lines())
+
+
+def replay_dlq() -> dict:
+    """Retry any events currently sitting in the Dead-Letter Queue."""
+    lines = _dlq_lines()
     if not lines:
-        print("DLQ is empty.")
-        return
+        return {"replayed": 0, "remaining": 0}
 
     remaining = []
     replayed_ok = 0
     for line in lines:
-        item = json.loads(line)
-        res = process_event(item["event"])
-        if res.get("status") == "PROCESSED":
+        try:
+            event = json.loads(line)["event"]
+        except (ValueError, KeyError, TypeError):
+            remaining.append(line)  # keep unreadable records for inspection
+            continue
+        if process_event(event, dead_letter=False).get("status") == "PROCESSED":
             replayed_ok += 1
         else:
             remaining.append(line)
 
-    with open(DLQ_PATH, "w", encoding="utf-8") as f:
-        for r in remaining:
-            f.write(r + "\n")
-
-    print(f"Replay finished: {replayed_ok} processed, {len(remaining)} still in DLQ.")
+    temp = DLQ_PATH + ".tmp"
+    with open(temp, "w", encoding="utf-8") as f:
+        f.writelines(r + "\n" for r in remaining)
+    os.replace(temp, DLQ_PATH)
+    return {"replayed": replayed_ok, "remaining": len(remaining)}
 
 
 if __name__ == "__main__":
@@ -132,5 +151,7 @@ if __name__ == "__main__":
             "is_annual_plan": 0,
         },
     ]
+    if not os.getenv("SCORING_API_KEY"):
+        raise SystemExit("Set SCORING_API_KEY (the same value the API uses) before sending events.")
     for evt in sample_events:
         print(process_event(evt))

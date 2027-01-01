@@ -1,0 +1,30 @@
+# Self-hosted Windmill Community Edition (100% Free & Open Source - AGPLv3)
+# Run with: docker compose -f docker-compose.windmill.yml up -d
+# Access UI at: http://localhost:8001 (default login: admin@windmill.dev / changeme)
+services:
+  windmill_db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: windmill
+      POSTGRES_PASSWORD: windmill_local_password
+      POSTGRES_DB: windmill
+    volumes:
+      - windmill_db_data:/var/lib/postgresql/data
+
+  windmill_server:
+    image: ghcr.io/windmill-labs/windmill:main
+    restart: unless-stopped
+    depends_on:
+      - windmill_db
+    environment:
+      DATABASE_URL: postgres://windmill:windmill_local_password@windmill_db:5432/windmill?sslmode=disable
+      MODE: standalone
+      BASE_URL: http://localhost:8001
+    ports:
+      - "8001:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  windmill_db_data:

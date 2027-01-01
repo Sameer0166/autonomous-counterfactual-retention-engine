@@ -1,8 +1,21 @@
-streamlit
-pandas
-numpy
-joblib
-requests
-plotly
-psycopg2-binary
-econml
+# Runtime dependencies (Streamlit Cloud installs this file).
+# econml and scikit-learn are pinned because models/causal_forest_crm.joblib is a pickle built against them.
+econml==0.17.1
+scikit-learn==1.9.1
+lightgbm>=4.5,<5
+joblib>=1.4,<2
+numpy>=1.26,<3
+scipy>=1.13,<2
+numba>=0.60
+pandas>=2.2,<4
+# Held at 1.69: the background canvas uses components.html, which Streamlit has marked for removal.
+streamlit>=1.69,<1.70
+plotly>=5.24,<8
+requests>=2.32.4,<3
+psycopg2-binary>=2.9.10,<3
+argon2-cffi>=23.1
+cryptography>=46
+fastapi>=0.120,<1
+pydantic>=2.11,<3
+slowapi>=0.1.9,<1
+uvicorn>=0.34,<1

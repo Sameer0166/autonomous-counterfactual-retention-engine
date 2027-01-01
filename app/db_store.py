@@ -1,561 +1,372 @@
-import hashlib
-import hmac
-import json
-import os
-import secrets
-import smtplib
+"""Persistence: PostgreSQL with automatic local SQLite fallback. Every data query is scoped by user_id."""
+import logging
+import queue
+import selectors
 import sqlite3
-from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
 import pandas as pd
-import requests
+
+from app.config import ROOT, get_setting
+from app.logging_utils import log_event
+from app.security import WRITE_ROLES, BackendChanged, PermissionDenied, User
 
 try:
     import psycopg2
-    HAS_PG = True
-except ImportError:
-    HAS_PG = False
+except ImportError:  # local SQLite mode does not need the driver
+    psycopg2 = None
 
-try:
-    import streamlit as st
-    HAS_ST = True
-except ImportError:
-    HAS_ST = False
-
-try:
-    from automation.windmill_auth_mailer import main as run_windmill_mailer_local
-    HAS_LOCAL_MAILER = True
-except Exception:
-    run_windmill_mailer_local = None
-    HAS_LOCAL_MAILER = False
+PG_RETRY_SECONDS = 60
+PG_CONNECT_TIMEOUT = 4
+_POOL_SIZE = 5
+_idle: "queue.LifoQueue" = queue.LifoQueue()
+_schema_lock = threading.Lock()
+_schema_ready: set[str] = set()
+_pg_down_until = 0.0
+_last_backend = "sqlite"
 
 
-def _cfg(key: str, default: str = "") -> str:
-    env_val = os.getenv(key)
-    if env_val is not None and str(env_val).strip() != "":
-        return str(env_val).strip()
-    if HAS_ST:
-        try:
-            if key in st.secrets and st.secrets[key] is not None:
-                return str(st.secrets[key]).strip()
-        except Exception:
-            pass
-    return default
+def sqlite_path() -> str:
+    return get_setting("SQLITE_PATH") or str(ROOT / "data" / "app_users.db")
 
 
-def get_database_url() -> str:
-    return _cfg("DATABASE_URL", "")
+def database_url() -> str:
+    return get_setting("DATABASE_URL")
 
 
-DB_PATH = "data/app_users.db"
-ALERT_LOG_PATH = "data/security_alerts.log"
+def backend_status() -> str:
+    """'cloud', 'fallback' (cloud configured but unreachable) or 'local'."""
+    if not database_url():
+        return "local"
+    return "cloud" if _last_backend == "postgres" else "fallback"
 
 
-def using_postgres() -> bool:
-    return bool(get_database_url()) and HAS_PG
+class Database:
+    """One transaction. SQL is always a static string with '?' placeholders and bound parameters."""
 
+    def __init__(self, raw, backend: str):
+        self.raw = raw
+        self.backend = backend
 
-def _ph() -> str:
-    return "%s" if using_postgres() else "?"
-
-
-def _connect():
-    db_url = get_database_url()
-    if db_url and HAS_PG:
-        return psycopg2.connect(db_url)
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    return sqlite3.connect(DB_PATH)
-
-
-def init_db() -> None:
-    with _connect() as conn:
-        cur = conn.cursor()
-        if using_postgres():
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT UNIQUE NOT NULL,
-                    display_name TEXT NOT NULL,
-                    email TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    failed_attempts INTEGER NOT NULL DEFAULT 0,
-                    reset_code TEXT,
-                    reset_expires_at TEXT,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_events (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    customer_id TEXT NOT NULL,
-                    tenure_months INTEGER,
-                    monthly_spend DOUBLE PRECISION,
-                    usage_drop_pct DOUBLE PRECISION,
-                    support_tickets INTEGER,
-                    days_since_login INTEGER,
-                    is_annual_plan INTEGER,
-                    predicted_cate DOUBLE PRECISION,
-                    expected_net_value DOUBLE PRECISION,
-                    cohort TEXT,
-                    recommended_action TEXT,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_scenarios (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    scenario_name TEXT NOT NULL,
-                    budget_cap DOUBLE PRECISION,
-                    offer_cost DOUBLE PRECISION,
-                    multiplier DOUBLE PRECISION,
-                    expected_roi DOUBLE PRECISION,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
+    def execute(self, sql: str, params: tuple = ()):
+        cursor = self.raw.cursor()
+        if self.backend == "postgres":
+            cursor.execute(sql.replace("?", "%s"), params or None)
         else:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    display_name TEXT NOT NULL,
-                    email TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    failed_attempts INTEGER NOT NULL DEFAULT 0,
-                    reset_code TEXT,
-                    reset_expires_at TEXT,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT NOT NULL,
-                    customer_id TEXT NOT NULL,
-                    tenure_months INTEGER,
-                    monthly_spend REAL,
-                    usage_drop_pct REAL,
-                    support_tickets INTEGER,
-                    days_since_login INTEGER,
-                    is_annual_plan INTEGER,
-                    predicted_cate REAL,
-                    expected_net_value REAL,
-                    cohort TEXT,
-                    recommended_action TEXT,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_scenarios (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT NOT NULL,
-                    scenario_name TEXT NOT NULL,
-                    budget_cap REAL,
-                    offer_cost REAL,
-                    multiplier REAL,
-                    expected_roi REAL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-        conn.commit()
+            cursor.execute(sql, params)
+        return cursor
+
+    def one(self, sql: str, params: tuple = ()):
+        return self.execute(sql, params).fetchone()
+
+    def all(self, sql: str, params: tuple = ()):
+        return self.execute(sql, params).fetchall()
+
+    def frame(self, sql: str, params: tuple = ()) -> pd.DataFrame:
+        cursor = self.execute(sql, params)
+        return pd.DataFrame(cursor.fetchall(), columns=[col[0] for col in cursor.description])
 
 
-def hash_password(password: str, salt: str | None = None) -> str:
-    if salt is None:
-        salt = os.urandom(16).hex()
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
-    return f"{salt}${digest}"
-
-
-def verify_password(password: str, stored_hash: str) -> bool:
+def _server_hung_up(conn) -> bool:
+    """An idle connection has nothing to read unless the server closed it. Local check, no round trip."""
     try:
-        salt, digest = stored_hash.split("$", 1)
-    except ValueError:
-        return False
-    computed = hash_password(password, salt).split("$", 1)[1]
-    return hmac.compare_digest(computed, digest)
+        with selectors.DefaultSelector() as selector:
+            selector.register(conn.fileno(), selectors.EVENT_READ)
+            return bool(selector.select(0))
+    except (OSError, ValueError):
+        return True
 
 
-def _send_smtp_direct(recipient_email: str, subject: str, body: str) -> tuple[bool, str]:
-    smtp_host = _cfg("SMTP_HOST", "")
-    smtp_port_raw = _cfg("SMTP_PORT", "587")
-    smtp_user = _cfg("SMTP_USER", "")
-    smtp_pass = _cfg("SMTP_PASS", "").replace(" ", "")
-    smtp_from = _cfg("SMTP_FROM", smtp_user)
-
-    if not (smtp_host and smtp_user and smtp_pass):
-        return False, "SMTP credentials not configured"
-
-    try:
-        smtp_port = int(smtp_port_raw)
-    except ValueError:
-        smtp_port = 587
-
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = smtp_from or smtp_user
-    msg["To"] = recipient_email
-    msg.set_content(body)
-
-    try:
-        if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
-                server.login(smtp_user, smtp_pass)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(smtp_user, smtp_pass)
-                server.send_message(msg)
-        return True, f"Email sent to {recipient_email}"
-    except Exception as exc:
-        return False, f"SMTP error: {exc}"
-
-
-def dispatch_via_windmill(
-    event_type: str,
-    username: str,
-    recipient_email: str,
-    subject: str,
-    body: str,
-    extra: dict | None = None,
-) -> tuple[bool, str]:
-    ts = datetime.now(timezone.utc).isoformat()
-    payload = {
-        "event_type": event_type,
-        "username": username,
-        "recipient_email": recipient_email,
-        "subject": subject,
-        "body": body,
-        "meta": extra or {},
-    }
-    try:
-        os.makedirs(os.path.dirname(ALERT_LOG_PATH), exist_ok=True)
-        with open(ALERT_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"timestamp_utc": ts, **payload}) + "\n")
-    except Exception:
-        pass
-
-    wm_url = _cfg("WINDMILL_WEBHOOK_URL", "")
-    wm_tok = _cfg("WINDMILL_TOKEN", "")
-    if HAS_ST:
+def _pg_checkout(url: str):
+    while True:
         try:
-            wm_url = str(st.session_state.get("windmill_url_override", wm_url) or "").strip()
-            wm_tok = str(st.session_state.get("windmill_token_override", wm_tok) or "").strip()
-        except Exception:
-            pass
-
-    if wm_url and not wm_url.startswith("http://localhost") and not wm_url.startswith("http://127.0.0.1"):
-        headers = {"Content-Type": "application/json"}
-        if wm_tok:
-            headers["Authorization"] = f"Bearer {wm_tok}"
-        try:
-            resp = requests.post(wm_url, json=payload, headers=headers, timeout=6)
-            if 200 <= resp.status_code < 300:
-                return True, f"Dispatched to {recipient_email}"
-        except Exception:
-            pass
-
-    smtp_ok, smtp_msg = _send_smtp_direct(recipient_email, subject, body)
-    if smtp_ok:
-        return True, smtp_msg
-
-    if HAS_LOCAL_MAILER and callable(run_windmill_mailer_local):
-        try:
-            res = run_windmill_mailer_local(**payload)
-            if isinstance(res, dict) and res.get("delivery_status") == "SENT_VIA_SMTP":
-                return True, f"Sent to {recipient_email}"
-        except Exception:
-            pass
-
-    return False, smtp_msg
-
-
-def register_user(username: str, display_name: str, email: str, password: str) -> tuple[bool, str]:
-    clean_user = username.strip().lower()
-    clean_email = email.strip().lower()
-    clean_name = display_name.strip() or clean_user
-    if len(clean_user) < 3:
-        return False, "Username must be at least 3 characters."
-    if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
-        return False, "Please enter a valid email address."
-    if len(password) < 6:
-        return False, "Password must be at least 6 characters."
-
-    p = _ph()
-    now = datetime.now(timezone.utc).isoformat()
-    try:
-        with _connect() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                f"""
-                INSERT INTO users (username, display_name, email, password_hash, failed_attempts, created_at)
-                VALUES ({p}, {p}, {p}, {p}, 0, {p})
-                """,
-                (clean_user, clean_name, clean_email, hash_password(password), now),
-            )
-            conn.commit()
-
-        welcome_subject = "Welcome to Causal Retention Workbench!"
-        welcome_body = (
-            f"Hello {clean_name},\n\n"
-            f"Welcome to Causal Retention Workbench! Your account has been successfully created.\n\n"
-            f"Account Details:\n"
-            f"- Username: @{clean_user}\n"
-            f"- Registered Email: {clean_email}\n\n"
-            f"You can now sign in to simulate counterfactual retention uplift, filter customer cohorts, "
-            f"score live customer events, and save campaign scenarios.\n\n"
-            f"Best regards,\n"
-            f"Causal Retention Workbench Team"
-        )
-        mail_sent, mail_status = dispatch_via_windmill(
-            event_type="NEW_USER_SIGNUP",
-            username=clean_user,
-            recipient_email=clean_email,
-            subject=welcome_subject,
-            body=welcome_body,
-            extra={"display_name": clean_name},
-        )
-        if mail_sent:
-            return True, f"Account created! Welcome email sent to {clean_email}."
-        return True, f"Account created! (Note: {mail_status})"
-    except Exception as exc:
-        if "unique" in str(exc).lower() or "integrity" in str(exc).lower():
-            return False, "Username already exists."
-        return False, f"Registration error: {exc}"
-
-
-def attempt_login(username: str, password: str) -> tuple[dict | None, str, bool]:
-    clean_user = username.strip().lower()
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            f"SELECT id, username, display_name, email, password_hash, failed_attempts FROM users WHERE username = {p}",
-            (clean_user,),
-        )
-        row = cur.fetchone()
-        if not row:
-            return None, "Invalid username or password.", False
-
-        uid, uname, dname, uemail, phash, attempts = row
-        if verify_password(password, phash):
-            cur.execute(f"UPDATE users SET failed_attempts = 0 WHERE id = {p}", (uid,))
-            conn.commit()
-            return {"username": uname, "display_name": dname, "email": uemail}, "Signed in.", False
-
-        new_attempts = int(attempts or 0) + 1
-        cur.execute(f"UPDATE users SET failed_attempts = {p} WHERE id = {p}", (new_attempts, uid))
-        conn.commit()
-
-        if new_attempts >= 3:
-            _, mail_status = dispatch_via_windmill(
-                event_type="THREE_FAILED_LOGINS",
-                username=uname,
-                recipient_email=uemail,
-                subject="Security Alert: 3 Failed Sign-In Attempts",
-                body=(
-                    f"Hi {dname},\n\n"
-                    f"3 failed password attempts occurred on your account (@{uname}).\n"
-                    f"If this wasn't you, reset your password using Forgot Password."
-                ),
-                extra={"failed_attempts": new_attempts},
-            )
-            return None, f"3 wrong password attempts! Security alert status: {mail_status}. Reset via Forgot Password.", True
-
-        rem = 3 - new_attempts
-        return None, f"Wrong password ({new_attempts}/3 attempts; security alert triggers after {rem} more).", False
-
-
-def send_forgot_password_code(username: str, email: str) -> tuple[bool, str, str | None]:
-    clean_user = username.strip().lower()
-    clean_email = email.strip().lower()
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(f"SELECT id, display_name, email FROM users WHERE username = {p}", (clean_user,))
-        row = cur.fetchone()
-        if not row:
-            return False, "No user found with that username.", None
-        uid, dname, stored_email = row
-        if (stored_email or "").strip().lower() != clean_email:
-            return False, "Email does not match the registered email for this username.", None
-
-        code = f"{secrets.randbelow(900000) + 100000}"
-        expires = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
-        cur.execute(
-            f"UPDATE users SET reset_code = {p}, reset_expires_at = {p} WHERE id = {p}",
-            (code, expires, uid),
-        )
-        conn.commit()
-
-    sent_live, mail_status = dispatch_via_windmill(
-        event_type="FORGOT_PASSWORD_REQUEST",
-        username=clean_user,
-        recipient_email=clean_email,
-        subject="Password Reset Code: Causal Retention Workbench",
-        body=(
-            f"Hi {dname},\n\n"
-            f"Your 6-digit password reset code for @{clean_user} is: {code}\n"
-            f"This code is valid for 15 minutes."
-        ),
-        extra={"reset_code": code},
-    )
-    if sent_live:
-        return True, f"Reset code sent to {clean_email}.", code
-    return True, f"{mail_status}. Local 6-digit reset code: {code}", code
-
-
-def complete_password_reset(username: str, email: str, code: str, new_password: str) -> tuple[bool, str]:
-    clean_user = username.strip().lower()
-    clean_email = email.strip().lower()
-    if len(new_password) < 6:
-        return False, "New password must be at least 6 characters."
-
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            f"SELECT id, display_name, email, reset_code, reset_expires_at FROM users WHERE username = {p}",
-            (clean_user,),
-        )
-        row = cur.fetchone()
-        if not row:
-            return False, "User not found."
-        uid, dname, stored_email, stored_code, expires_str = row
-        if (stored_email or "").strip().lower() != clean_email:
-            return False, "Email does not match this account."
-        if not stored_code or code.strip() != stored_code.strip():
-            return False, "Invalid or already-used reset code. Click 'Send Reset Code' first to generate a fresh code."
-        if expires_str:
+            conn, last_used = _idle.get_nowait()
+        except queue.Empty:
+            break
+        if conn.closed:
+            continue
+        if _server_hung_up(conn):
+            conn.close()
+            continue
+        if time.monotonic() - last_used > 30:  # the pooler may have dropped an idle connection
             try:
-                if datetime.now(timezone.utc) > datetime.fromisoformat(expires_str):
-                    return False, "Reset code expired. Request a new code."
-            except ValueError:
-                pass
+                conn.cursor().execute("SELECT 1")
+                conn.rollback()
+            except psycopg2.Error:
+                conn.close()
+                continue
+        return conn
+    kwargs = {"connect_timeout": PG_CONNECT_TIMEOUT}
+    host = urlsplit(url).hostname or ""
+    if host not in {"", "localhost", "127.0.0.1", "::1"} and "sslmode" not in url:
+        kwargs["sslmode"] = "require"
+    return psycopg2.connect(url, **kwargs)
 
-        cur.execute(
-            f"""
-            UPDATE users
-            SET password_hash = {p}, failed_attempts = 0, reset_code = NULL, reset_expires_at = NULL
-            WHERE id = {p}
-            """,
-            (hash_password(new_password), uid),
+
+def _open() -> Database:
+    global _pg_down_until
+    url = database_url()
+    if url and psycopg2 is not None and time.monotonic() >= _pg_down_until:
+        try:
+            raw = _pg_checkout(url)
+        except psycopg2.Error as exc:  # unreachable, asleep, bad password or malformed URL
+            # Errors about a malformed URL can quote part of it (password included), so only
+            # connection failures are logged with their message.
+            detail = str(exc).split("\n")[0][:200] if isinstance(exc, psycopg2.OperationalError) else ""
+            log_event("database.unreachable_using_local_fallback", logging.ERROR,
+                      error=type(exc).__name__, detail=detail, retry_in_s=PG_RETRY_SECONDS)
+            _pg_down_until = time.monotonic() + PG_RETRY_SECONDS
+        else:
+            return Database(raw, "postgres")
+    path = sqlite_path()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    return Database(sqlite3.connect(path, timeout=10), "sqlite")
+
+
+@contextmanager
+def connect():
+    """Yield a Database, commit on success, roll back on error, and always release the connection."""
+    global _last_backend, _pg_down_until
+    db = _open()
+    broken = False
+    try:
+        _ensure_schema(db)
+        _last_backend = db.backend
+        yield db
+        db.raw.commit()
+    except BaseException as exc:
+        broken = psycopg2 is not None and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
+        if broken:
+            _pg_down_until = time.monotonic() + PG_RETRY_SECONDS
+            log_event("database.connection_lost", logging.ERROR)
+        else:
+            db.raw.rollback()
+        raise
+    finally:
+        if db.backend == "postgres" and not broken and not db.raw.closed and _idle.qsize() < _POOL_SIZE:
+            _idle.put((db.raw, time.monotonic()))
+        else:
+            db.raw.close()
+
+
+# --- Schema -------------------------------------------------------------------
+
+_TABLES = {
+    "users": """
+        CREATE TABLE IF NOT EXISTS users (
+            id {pk},
+            username TEXT UNIQUE NOT NULL,
+            display_name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            reset_code TEXT,
+            reset_expires_at TEXT,
+            created_at TEXT NOT NULL
+        )""",
+    "user_events": """
+        CREATE TABLE IF NOT EXISTS user_events (
+            id {pk},
+            username TEXT NOT NULL,
+            customer_id TEXT NOT NULL,
+            tenure_months INTEGER,
+            monthly_spend {real},
+            usage_drop_pct {real},
+            support_tickets INTEGER,
+            days_since_login INTEGER,
+            is_annual_plan INTEGER,
+            predicted_cate {real},
+            expected_net_value {real},
+            cohort TEXT,
+            recommended_action TEXT,
+            created_at TEXT NOT NULL
+        )""",
+    "user_scenarios": """
+        CREATE TABLE IF NOT EXISTS user_scenarios (
+            id {pk},
+            username TEXT NOT NULL,
+            scenario_name TEXT NOT NULL,
+            budget_cap {real},
+            offer_cost {real},
+            multiplier {real},
+            expected_roi {real},
+            created_at TEXT NOT NULL
+        )""",
+    "login_attempts": """
+        CREATE TABLE IF NOT EXISTS login_attempts (
+            id {pk},
+            kind TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip TEXT,
+            created_at {real} NOT NULL
+        )""",
+    "api_sessions": """
+        CREATE TABLE IF NOT EXISTS api_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            session_version INTEGER NOT NULL,
+            expires_at {real} NOT NULL
+        )""",
+}
+
+# Additive only, so an older version of the app keeps working against a migrated database.
+_NEW_COLUMNS = (
+    ("users", "role", "TEXT NOT NULL DEFAULT 'analyst'"),
+    ("users", "session_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "reset_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("user_events", "user_id", "INTEGER"),
+    ("user_scenarios", "user_id", "INTEGER"),
+)
+
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_events_user ON user_events (user_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_scenarios_user ON user_scenarios (user_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_user ON login_attempts (kind, username, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_ip ON login_attempts (kind, ip, created_at)",
+)
+
+_BACKFILL = (
+    "UPDATE user_events SET user_id = (SELECT id FROM users WHERE users.username = user_events.username) "
+    "WHERE user_id IS NULL",
+    "UPDATE user_scenarios SET user_id = (SELECT id FROM users WHERE users.username = user_scenarios.username) "
+    "WHERE user_id IS NULL",
+    # Reset codes are now stored hashed; any plaintext code left over is discarded.
+    "UPDATE users SET reset_code = NULL, reset_expires_at = NULL "
+    "WHERE reset_code IS NOT NULL AND reset_code NOT LIKE '$argon2%'",
+)
+
+
+def _existing_columns(db: Database, table: str) -> set[str]:
+    if db.backend == "postgres":
+        rows = db.all(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = ?",
+            (table,),
         )
-        conn.commit()
-
-    _, mail_status = dispatch_via_windmill(
-        event_type="PASSWORD_RESET_COMPLETED",
-        username=clean_user,
-        recipient_email=clean_email,
-        subject="Password Changed: Causal Retention Workbench",
-        body=f"Hi {dname},\n\nYour password for @{clean_user} was successfully reset.",
-    )
-    return True, f"Password updated! Sign in with your new password. ({mail_status})"
+        return {row[0] for row in rows}
+    # table comes from the constants above, never from user input
+    return {row[1] for row in db.all(f"PRAGMA table_info({table})")}
 
 
-def delete_user_account(username: str) -> None:
-    clean_user = username.strip().lower()
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(f"DELETE FROM user_events WHERE username = {p}", (clean_user,))
-        cur.execute(f"DELETE FROM user_scenarios WHERE username = {p}", (clean_user,))
-        cur.execute(f"DELETE FROM users WHERE username = {p}", (clean_user,))
-        conn.commit()
+def _ensure_schema(db: Database) -> None:
+    key = database_url() if db.backend == "postgres" else sqlite_path()
+    if key in _schema_ready:
+        return
+    with _schema_lock:
+        if key in _schema_ready:
+            return
+        types = (
+            {"pk": "SERIAL PRIMARY KEY", "real": "DOUBLE PRECISION"}
+            if db.backend == "postgres"
+            else {"pk": "INTEGER PRIMARY KEY AUTOINCREMENT", "real": "REAL"}
+        )
+        for name, ddl in _TABLES.items():
+            db.execute(ddl.format(**types))
+            if db.backend == "postgres" and name in {"login_attempts", "api_sessions"}:
+                # Blocks Supabase's public REST roles; the app connects as the owner and is unaffected.
+                db.execute(f"ALTER TABLE {name} ENABLE ROW LEVEL SECURITY")
+        for table, column, spec in _NEW_COLUMNS:
+            if column not in _existing_columns(db, table):
+                guard = "IF NOT EXISTS " if db.backend == "postgres" else ""  # two processes may start together
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {guard}{column} {spec}")
+        for statement in _INDEXES + _BACKFILL:
+            db.execute(statement)
+        db.raw.commit()
+        _schema_ready.add(key)
 
 
-def save_user_event(username: str, payload: dict, result: dict) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            f"""
+# --- Authorisation ------------------------------------------------------------
+
+def require_role(db: Database, user: User, roles: tuple[str, ...]) -> None:
+    """Server-side check against the database, not against what the browser session claims."""
+    if db.backend != user.backend:
+        raise BackendChanged()
+    row = db.one("SELECT role, session_version FROM users WHERE id = ?", (user.id,))
+    if not row or row[1] != user.session_version or row[0] not in roles:
+        log_event("authz.denied", logging.WARNING, user_id=user.id, needed=list(roles))
+        raise PermissionDenied()
+
+
+_ANY_ROLE = ("admin", "analyst", "viewer")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# --- User-owned data ----------------------------------------------------------
+
+def save_user_event(user: User, payload: dict, result: dict) -> None:
+    with connect() as db:
+        require_role(db, user, WRITE_ROLES)
+        db.execute(
+            """
             INSERT INTO user_events (
-                username, customer_id, tenure_months, monthly_spend, usage_drop_pct,
+                user_id, username, customer_id, tenure_months, monthly_spend, usage_drop_pct,
                 support_tickets, days_since_login, is_annual_plan,
                 predicted_cate, expected_net_value, cohort, recommended_action, created_at
-            ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                username,
-                result["customer_id"],
-                payload["tenure_months"],
-                payload["monthly_spend"],
-                payload["usage_drop_pct"],
-                payload["support_tickets"],
-                payload["days_since_login"],
-                payload["is_annual_plan"],
-                result["predicted_cate"],
-                result["expected_net_value"],
-                result["cohort"],
-                result["recommended_action"],
-                now,
+                user.id, user.username, result["customer_id"], payload["tenure_months"],
+                payload["monthly_spend"], payload["usage_drop_pct"], payload["support_tickets"],
+                payload["days_since_login"], payload["is_annual_plan"], result["predicted_cate"],
+                result["expected_net_value"], result["cohort"], result["recommended_action"], _now(),
             ),
         )
-        conn.commit()
 
 
-def load_user_events(username: str) -> pd.DataFrame:
-    p = _ph()
-    query = f"""
-        SELECT created_at, customer_id, cohort, recommended_action,
-               predicted_cate, expected_net_value, monthly_spend, usage_drop_pct, support_tickets
-        FROM user_events
-        WHERE username = {p}
-        ORDER BY id DESC
-    """
-    with _connect() as conn:
-        return pd.read_sql_query(query, conn, params=(username,))
-
-
-def clear_user_events(username: str) -> None:
-    clean_user = username.strip().lower()
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(f"DELETE FROM user_events WHERE username = {p}", (clean_user,))
-        conn.commit()
-
-
-def save_user_scenario(username: str, name: str, budget: float, cost: float, mult: float, roi: float) -> None:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    p = _ph()
-    with _connect() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            f"""
-            INSERT INTO user_scenarios (username, scenario_name, budget_cap, offer_cost, multiplier, expected_roi, created_at)
-            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+def save_user_scenario(user: User, name: str, budget: float, cost: float, mult: float, roi: float) -> None:
+    with connect() as db:
+        require_role(db, user, WRITE_ROLES)
+        db.execute(
+            """
+            INSERT INTO user_scenarios
+                (user_id, username, scenario_name, budget_cap, offer_cost, multiplier, expected_roi, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (username, name.strip() or "Untitled Scenario", budget, cost, mult, roi, now),
+            (user.id, user.username, name[:120] or "Untitled Scenario", budget, cost, mult, roi, _now()),
         )
-        conn.commit()
 
 
-def load_user_scenarios(username: str) -> pd.DataFrame:
-    p = _ph()
-    query = f"""
-        SELECT id, created_at, scenario_name, budget_cap, offer_cost, multiplier, expected_roi
-        FROM user_scenarios
-        WHERE username = {p}
-        ORDER BY id DESC
-    """
-    with _connect() as conn:
-        return pd.read_sql_query(query, conn, params=(username,))
+def load_workspace(user: User) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The signed-in user's events and scenarios over a single connection."""
+    with connect() as db:
+        require_role(db, user, _ANY_ROLE)
+        events = db.frame(
+            """
+            SELECT created_at, customer_id, cohort, recommended_action,
+                   predicted_cate, expected_net_value, monthly_spend, usage_drop_pct, support_tickets
+            FROM user_events WHERE user_id = ? ORDER BY id DESC
+            """,
+            (user.id,),
+        )
+        scenarios = db.frame(
+            """
+            SELECT id, created_at, scenario_name, budget_cap, offer_cost, multiplier, expected_roi
+            FROM user_scenarios WHERE user_id = ? ORDER BY id DESC
+            """,
+            (user.id,),
+        )
+    return events, scenarios
+
+
+def clear_user_events(user: User) -> None:
+    with connect() as db:
+        require_role(db, user, WRITE_ROLES)
+        db.execute("DELETE FROM user_events WHERE user_id = ?", (user.id,))
+
+
+def delete_user_account(user: User) -> None:
+    with connect() as db:
+        require_role(db, user, _ANY_ROLE)
+        db.execute("DELETE FROM user_events WHERE user_id = ?", (user.id,))
+        db.execute("DELETE FROM user_scenarios WHERE user_id = ?", (user.id,))
+        db.execute("DELETE FROM api_sessions WHERE user_id = ?", (user.id,))
+        db.execute("DELETE FROM users WHERE id = ?", (user.id,))
+    log_event("account.deleted", user_id=user.id)

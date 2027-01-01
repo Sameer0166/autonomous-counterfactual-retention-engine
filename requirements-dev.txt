@@ -1,0 +1,8 @@
+-r requirements.txt
+pytest>=8.3
+httpx>=0.28
+bandit>=1.8
+pip-audit>=2.9
+# Only for regenerating datasets and retraining (src/data, src/models)
+scikit-uplift>=0.5
+matplotlib>=3.9

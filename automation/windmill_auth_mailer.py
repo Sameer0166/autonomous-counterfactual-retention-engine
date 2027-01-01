@@ -1,6 +1,7 @@
 import json
 import os
 import smtplib
+import ssl
 from datetime import datetime, timezone
 from email.message import EmailMessage
 
@@ -24,9 +25,7 @@ def main(
         "orchestrator": "windmill",
         "event_type": event_type,
         "username": username,
-        "recipient_email": recipient_email,
         "subject": subject,
-        "meta": meta or {},
     }
 
     smtp_host = os.getenv("SMTP_HOST", "").strip()
@@ -43,7 +42,7 @@ def main(
         msg.set_content(body)
 
         with smtplib.SMTP(smtp_host, smtp_port, timeout=8) as server:
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())
             if smtp_user and smtp_pass:
                 server.login(smtp_user, smtp_pass)
             server.send_message(msg)
@@ -62,7 +61,7 @@ if __name__ == "__main__":
     sample = main(
         event_type="TEST_PING",
         username="sameerpasha0166",
-        recipient_email="sameerpasha0166@gmail.com",
+        recipient_email=os.getenv("TEST_RECIPIENT", ""),
         subject="Windmill Auth Mailer Check",
         body="Windmill local runner verified.",
     )

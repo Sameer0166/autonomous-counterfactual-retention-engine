@@ -3,22 +3,7 @@ import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import sklearn.utils.validation as _val
 from sklearn.linear_model import LogisticRegression
-
-# Compatibility shim for econml on scikit-learn >= 1.8
-_orig_check_array = _val.check_array
-
-
-def _patched_check_array(*args, **kwargs):
-    if "force_all_finite" in kwargs:
-        val = kwargs.pop("force_all_finite")
-        if "ensure_all_finite" not in kwargs:
-            kwargs["ensure_all_finite"] = val
-    return _orig_check_array(*args, **kwargs)
-
-
-_val.check_array = _patched_check_array
 
 PROCESSED_DIR = "data/processed"
 MODELS_DIR = "models"
