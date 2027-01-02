@@ -9,6 +9,7 @@ MAX_UPLOAD_MB = 5
 MAX_ROWS = 50_000
 MAX_COLUMNS = 100
 MIN_RECOGNISED_FEATURES = 3
+SCORE_CHUNK = 2_500
 
 REQUIRED_FEATURES = [
     "tenure_months",
@@ -97,7 +98,7 @@ def _clean_plan_series(series: pd.Series) -> pd.Series:
     return (combined >= 0.5).astype(int)
 
 
-def prepare_dataset_safely(raw_df: pd.DataFrame, model_artifact) -> tuple[pd.DataFrame, dict]:
+def prepare_dataset_safely(raw_df: pd.DataFrame, model_artifact, progress=None) -> tuple[pd.DataFrame, dict]:
     df_clean = raw_df.copy()
     df_clean.columns = [_normalise(c) for c in df_clean.columns]
 
@@ -165,14 +166,21 @@ def prepare_dataset_safely(raw_df: pd.DataFrame, model_artifact) -> tuple[pd.Dat
 
     if model_artifact is not None:
         X_in = df_clean[model_artifact["feature_cols"]]
-        preds = model_artifact["model"].effect(X_in).ravel()
+        parts = []
+        for start in range(0, len(X_in), SCORE_CHUNK):  # each row is scored on its own, so chunking is safe
+            parts.append(model_artifact["model"].effect(X_in.iloc[start:start + SCORE_CHUNK]).ravel())
+            if progress:
+                progress(min(1.0, (start + SCORE_CHUNK) / len(X_in)))
+        preds = np.concatenate(parts)
         df_clean["pred_cate_cf"] = np.round(preds, 4)
     elif "pred_cate_cf" not in df_clean.columns:
         df_clean["pred_cate_cf"] = 0.05
     else:
         df_clean["pred_cate_cf"] = _clean_numeric_series(df_clean["pred_cate_cf"]).fillna(0.0).clip(-1.0, 1.0)
 
-    if "true_cate" not in df_clean.columns:
+    has_true_cate = "true_cate" in df_clean.columns
+    has_churn_score = "baseline_y_prob" in df_clean.columns
+    if not has_true_cate:
         df_clean["true_cate"] = df_clean["pred_cate_cf"]
     else:
         df_clean["true_cate"] = (
@@ -186,6 +194,8 @@ def prepare_dataset_safely(raw_df: pd.DataFrame, model_artifact) -> tuple[pd.Dat
 
     return df_clean, {
         "rows_final": len(df_clean),
+        "has_true_cate": has_true_cate,
+        "has_churn_score": has_churn_score,
         "dups_removed": dups_removed,
         "mapped_aliases": mapped_aliases,
         "imputed_cols": sorted(list(set(imputed_cols))),

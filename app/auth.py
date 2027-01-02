@@ -19,6 +19,7 @@ LOCK_WINDOW = 15 * 60
 MAX_USER_FAILURES = 5
 RESET_CODE_MINUTES = 15
 MAX_CODE_GUESSES = 5
+SESSION_RECHECK_SECONDS = 60
 GENERIC_RESET_MESSAGE = "If that username and email match an account, a 6-digit code is on its way."
 BAD_CODE_MESSAGE = "Invalid or expired code. Request a new one and try again."
 _USER_COLUMNS = "SELECT id, username, display_name, email, role, session_version FROM users "
@@ -263,16 +264,15 @@ def complete_password_reset(username: str, email: str, code: str, new_password: 
 def new_ui_session(user: User) -> dict:
     now = time.time()
     return {"user_id": user.id, "backend": user.backend, "version": user.session_version,
-            "issued_at": now, "last_seen": now}
+            "issued_at": now, "last_seen": now, "checked_at": now}
 
 
 def validate_ui_session(session: dict) -> tuple[User | None, str]:
     """Re-checked on every rerun: expiry, deletion, password change and current role."""
     now = time.time()
-    if now - session["issued_at"] > get_int("SESSION_MAX_HOURS", 8) * 3600:
-        return None, "Your session expired. Please sign in again."
-    if now - session["last_seen"] > get_int("SESSION_IDLE_MINUTES", 30) * 60:
-        return None, "You were signed out after a period of inactivity."
+    expired = _expiry_reason(session, now)
+    if expired:
+        return None, expired
     with db_store.connect() as db:
         if db.backend != session["backend"]:
             return None, "The database connection changed. Please sign in again."
@@ -280,8 +280,29 @@ def validate_ui_session(session: dict) -> tuple[User | None, str]:
         backend = db.backend
     if not row or row[5] != session["version"]:
         return None, "Your session is no longer valid. Please sign in again."
-    session["last_seen"] = now
+    session["last_seen"] = session["checked_at"] = now
     return _user(row, backend), ""
+
+
+def _expiry_reason(session: dict, now: float) -> str:
+    if now - session["issued_at"] > get_int("SESSION_MAX_HOURS", 8) * 3600:
+        return "Your session expired. Please sign in again."
+    if now - session["last_seen"] > get_int("SESSION_IDLE_MINUTES", 30) * 60:
+        return "You were signed out after a period of inactivity."
+    return ""
+
+
+def keep_session_alive(session: dict | None) -> str:
+    """For partial reruns. Returns why to sign out, or "". The database is asked at most once a minute."""
+    if not session:
+        return "Please sign in again."
+    now = time.time()
+    if now - session["checked_at"] >= SESSION_RECHECK_SECONDS:
+        return validate_ui_session(session)[1]
+    expired = _expiry_reason(session, now)
+    if not expired:
+        session["last_seen"] = now
+    return expired
 
 
 # --- API sessions (cookie tokens, only hashes stored) --------------------------

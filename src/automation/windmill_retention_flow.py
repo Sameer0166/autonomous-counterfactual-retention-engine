@@ -50,7 +50,10 @@ def score_and_route_single(
     last_error = ""
     for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.post(f"{api_url}/score", json=event, timeout=5)
+            resp = requests.post(
+                f"{api_url}/score", json=event, timeout=5, allow_redirects=False,
+                headers={"X-API-Key": os.getenv("SCORING_API_KEY", "")},
+            )
             if resp.status_code == 200:
                 scored = resp.json()
                 decision = {

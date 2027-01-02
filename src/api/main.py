@@ -14,6 +14,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from app import auth
+from app.analytics import classify_cohort_and_action
 from app.config import ROOT, get_bool, get_list, get_setting
 from app.logging_utils import log_exception
 from app.security import CUSTOMER_ID_RE, is_public_ip
@@ -116,18 +117,6 @@ def require_scorer(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Cross-site request refused.")
     if not user.can_write:
         raise HTTPException(status_code=403, detail="Your role cannot score events.")
-
-
-def classify_cohort_and_action(pred_cate: float, expected_net_value: float) -> tuple[str, str]:
-    if pred_cate < -0.05:
-        return "Sleeping Dog", "SUPPRESS_OUTREACH"
-    if pred_cate >= 0.08 and expected_net_value > 0:
-        return "Persuadable", "TRIGGER_RETENTION_OFFER"
-    if pred_cate >= 0.08 and expected_net_value <= 0:
-        return "Persuadable", "HOLD_LOW_NET_ROI"
-    if pred_cate < 0.02 and abs(pred_cate) <= 0.05:
-        return "Sure Thing / Low Lift", "SKIP_NO_OFFER"
-    return "Lost Cause / Marginal", "SKIP_NO_OFFER"
 
 
 @app.get("/")
