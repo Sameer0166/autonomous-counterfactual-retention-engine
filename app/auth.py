@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from app import db_store, mailer
 from app.config import get_int, get_list, get_setting
-from app.logging_utils import log_event
+from app.logging_utils import log_event, log_exception
 from app.security import (
     DUMMY_HASH, EMAIL_RE, PASSWORD_MAX, USERNAME_RE, User, clean_display_name, hash_password,
     needs_rehash, password_problem, verify_password,
@@ -132,13 +132,18 @@ def register_user(username: str, display_name: str, email: str, password: str,
     except tuple(integrity_errors):
         return False, "That username isn't available."
     log_event("account.created", username=uname, role=role)
-    mailer.notify(
-        event_type="NEW_USER_SIGNUP", username=uname, recipient_email=mail,
-        subject="Welcome to Causal Retention Workbench!",
-        body=(f"Hello {name or uname},\n\nYour account @{uname} has been created.\n"
-              "If you did not sign up, you can ignore this message.\n\nCausal Retention Workbench"),
-    )
+    _send_welcome(uname, name or uname, mail, role)
     return True, "Account created. You can sign in now."
+
+
+def _send_welcome(username: str, display_name: str, email: str, role: str) -> None:
+    """Best effort: the account already exists, so nothing here may fail the sign-up."""
+    try:
+        subject, body, html = mailer.welcome_email(username, display_name, role)
+        mailer.notify(event_type="NEW_USER_SIGNUP", username=username, recipient_email=email,
+                      subject=subject, body=body, html=html)
+    except Exception:
+        log_exception("mail.welcome_failed", username=username)
 
 
 def attempt_login(username: str, password: str, ip: str | None = None) -> LoginResult:

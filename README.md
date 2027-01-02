@@ -165,6 +165,8 @@ uvicorn src.api.main:app --port 8000
 
 Optional Windmill: set `SCORING_API_KEY` in your shell or `.env`, then run `docker compose -f docker-compose.windmill.yml up -d`. The compose file passes the key to scripts. Run `src/automation/windmill_retention_flow.py` with at least one event. On Linux, start the API with `--host 0.0.0.0` so the container can reach it (trusted networks only).
 
+**Welcome email.** Each new account gets one welcome email (plain text and HTML) through the `SMTP_*` settings. Sign-up works without them; no email is sent. `APP_PUBLIC_URL` sets the link in it. To send it through Windmill instead, deploy `src/automation/windmill_welcome_flow.py` and set `WINDMILL_WELCOME_WEBHOOK_URL` and `WINDMILL_TOKEN`. Use the webhook that returns a job id straight away; SMTP is the fallback only if Windmill does not accept the job. A hosted Windmill host must be in `WEBHOOK_ALLOWED_HOSTS`. On the local Windmill, the compose file passes the `SMTP_*` values to scripts, so any script there can read them.
+
 ---
 
 ## Verification & Testing

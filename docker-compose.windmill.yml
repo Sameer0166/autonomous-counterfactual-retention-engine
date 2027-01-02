@@ -22,7 +22,12 @@ services:
       MODE: standalone
       BASE_URL: http://localhost:8001
       # Windmill passes a worker variable to scripts only if it is listed here.
-      WHITELIST_ENVS: SCORING_API_KEY,SCORING_API_URL
+      WHITELIST_ENVS: SCORING_API_KEY,SCORING_API_URL,SMTP_HOST,SMTP_PORT,SMTP_USER,SMTP_PASS,SMTP_FROM
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       SCORING_API_KEY: ${SCORING_API_KEY:-}
       SCORING_API_URL: ${WINDMILL_SCORING_API_URL:-http://host.docker.internal:8000}
     ports:
