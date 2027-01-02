@@ -128,3 +128,23 @@ def test_removed_account_is_noticed_within_a_minute():
     session["checked_at"] -= auth.SESSION_RECHECK_SECONDS
     assert auth.keep_session_alive(session)
     assert auth.keep_session_alive(None)
+
+
+def _scripts(at):
+    return [block.proto for block in at.get("html") if block.proto.unsafe_allow_javascript]
+
+
+def test_sign_in_page_runs_no_javascript():
+    at = _app().run()
+    assert not at.exception and not _scripts(at)
+
+
+def test_animated_background_is_opt_in():
+    _register("ann")
+    at = _sign_in("ann")
+    assert not _scripts(at)
+    _widget(at.toggle, "Animated background").set_value(True).run()
+    [script] = _scripts(at)
+    assert "prefers-reduced-motion" in script.body and "document.hidden" in script.body
+    _widget(at.toggle, "Animated background").set_value(False).run()
+    assert not at.exception and not _scripts(at)

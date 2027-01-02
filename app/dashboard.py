@@ -615,6 +615,57 @@ def scorer_panel(user) -> None:
         show_score(result)
 
 
+@st.fragment
+def admin_panel(user) -> None:
+    """Admin clicks rerun only this panel, so the charts are not redrawn each time."""
+    require_live_session()
+    st.markdown("#### Users")
+    with guarded("manage users"):
+        users_df = admin.list_users(user)
+        st.dataframe(sanitize_for_export(users_df), width="stretch", hide_index=True)
+        others = users_df[users_df["id"] != user.id]
+        if not others.empty:
+            names = dict(zip(others["id"].astype(int), others["username"]))
+            a1, a2 = st.columns(2)
+            target = a1.selectbox("User", options=list(names), format_func=names.get)
+            new_role = a2.selectbox("Role", options=list(ROLES), index=ROLES.index("analyst"))
+            b1, b2 = st.columns(2)
+            if b1.button("Change role", width="stretch"):
+                admin.set_role(user, int(target), new_role)
+                st.success(f"{names[target]} is now {new_role}.")
+            if b2.button("Unlock sign-in", width="stretch"):
+                admin.unlock_user(user, names[target])
+                st.success("Unlocked.")
+
+    st.markdown("#### System Logs")
+    with guarded("read the logs"):
+        if st.checkbox("Show recent log entries"):
+            st.code(admin.read_logs(user) or "No entries yet.", language="json")
+
+    st.markdown("#### Dead-Letter Queue")
+    with guarded("work with the queue"):
+        waiting = admin.dlq_size(user)
+        st.caption(f"{waiting} event(s) waiting.")
+        if st.button("Replay queue", disabled=not waiting):
+            outcome = admin.replay_dlq(user)
+            st.success(f"{outcome['replayed']} processed, {outcome['remaining']} still queued.")
+
+    st.markdown("#### Database Backups")
+    with guarded("manage backups"):
+        if not get_setting("BACKUP_ENCRYPTION_KEY"):
+            st.caption("Set BACKUP_ENCRYPTION_KEY to enable encrypted backups.")
+        else:
+            if st.button("Create backup now"):
+                admin.create_backup(user)
+                st.success("Backup created.")
+            files = admin.list_backups(user)
+            if files:
+                st.download_button(
+                    "Download latest (encrypted)", data=files[0].read_bytes(),
+                    file_name=files[0].name, mime="application/octet-stream", on_click="ignore",
+                )
+
+
 artifact_status = load_model_artifact() is not None
 db_badge, db_colour = {
     "cloud": ("CLOUD DB", "#34D399"),
@@ -674,6 +725,12 @@ if uploaded_csv is not None:
 if dataset is None and st.session_state.get("use_sample"):
     dataset = (*load_sample_dataset(), "sample")
 
+with st.sidebar:  # only after sign-in, so the sign-in page runs no scripts
+    st.markdown("---")
+    if st.toggle("Animated background", key="animated_background",
+                 help="Soft colours that follow your mouse. Stays still if your device asks for reduced motion."):
+        ui.liquid_background()
+
 tab_names = ["Analytics & ROI", "Live Event Scorer", "Saved Scenarios & Events", "Account & Data"]
 if active_user.role == "admin":
     tab_names.append("Admin")
@@ -709,6 +766,7 @@ with t_vault:
                 data=sanitize_for_export(ev_df).to_csv(index=False).encode("utf-8"),
                 file_name=f"events_user_{active_user.id}.csv",
                 mime="text/csv",
+                on_click="ignore",
             )
             if active_user.can_write and st.button("Clear Event History"):
                 cleared = False
@@ -745,48 +803,4 @@ with t_settings:
 
 if t_admin is not None:
     with t_admin:
-        st.markdown("#### Users")
-        with guarded("manage users"):
-            users_df = admin.list_users(active_user)
-            st.dataframe(sanitize_for_export(users_df), width="stretch", hide_index=True)
-            others = users_df[users_df["id"] != active_user.id]
-            if not others.empty:
-                names = dict(zip(others["id"].astype(int), others["username"]))
-                a1, a2 = st.columns(2)
-                target = a1.selectbox("User", options=list(names), format_func=names.get)
-                new_role = a2.selectbox("Role", options=list(ROLES), index=ROLES.index("analyst"))
-                b1, b2 = st.columns(2)
-                if b1.button("Change role", width="stretch"):
-                    admin.set_role(active_user, int(target), new_role)
-                    st.success(f"{names[target]} is now {new_role}.")
-                if b2.button("Unlock sign-in", width="stretch"):
-                    admin.unlock_user(active_user, names[target])
-                    st.success("Unlocked.")
-
-        st.markdown("#### System Logs")
-        with guarded("read the logs"):
-            if st.checkbox("Show recent log entries"):
-                st.code(admin.read_logs(active_user) or "No entries yet.", language="json")
-
-        st.markdown("#### Dead-Letter Queue")
-        with guarded("work with the queue"):
-            waiting = admin.dlq_size(active_user)
-            st.caption(f"{waiting} event(s) waiting.")
-            if st.button("Replay queue", disabled=not waiting):
-                outcome = admin.replay_dlq(active_user)
-                st.success(f"{outcome['replayed']} processed, {outcome['remaining']} still queued.")
-
-        st.markdown("#### Database Backups")
-        with guarded("manage backups"):
-            if not get_setting("BACKUP_ENCRYPTION_KEY"):
-                st.caption("Set BACKUP_ENCRYPTION_KEY to enable encrypted backups.")
-            else:
-                if st.button("Create backup now"):
-                    admin.create_backup(active_user)
-                    st.success("Backup created.")
-                files = admin.list_backups(active_user)
-                if files:
-                    st.download_button(
-                        "Download latest (encrypted)", data=files[0].read_bytes(),
-                        file_name=files[0].name, mime="application/octet-stream",
-                    )
+        admin_panel(active_user)

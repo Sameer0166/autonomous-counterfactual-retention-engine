@@ -13,6 +13,7 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 import pandas as pd
 import requests
 
@@ -94,6 +95,14 @@ def main(
     api_url: str = DEFAULT_API_URL,
 ) -> dict[str, Any]:
     """Windmill entry point: processes a batch of customer events and returns summary metrics."""
+    if not os.getenv("SCORING_API_KEY"):
+        raise RuntimeError(
+            "SCORING_API_KEY is not set for this job. Use the same value as the scoring API; "
+            "on a Windmill worker it must also be listed in WHITELIST_ENVS."
+        )
+    target = urlsplit(api_url)
+    if target.scheme != "https" and target.hostname not in ("localhost", "127.0.0.1", "host.docker.internal"):
+        raise ValueError("SCORING_API_URL must use https; plain http is only for an API on this machine.")
     if not events:
         # Default sample batch from processed CRM records when triggered without custom payload
         crm_path = "data/processed/synthetic_crm.csv"

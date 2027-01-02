@@ -61,6 +61,84 @@ code, pre, .mono { font-family:'JetBrains Mono', monospace; }
 """
 
 
+# Runs in the page itself. A fixed string: never format user data into it.
+# It is drawn at 1/8 size and stretched by CSS, which keeps it soft and cheap.
+_LIQUID_BACKGROUND = """
+<div id="liquid-bg-on" hidden></div>
+<script>
+(() => {
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)');
+  if (window.__liquidBg || calm.matches) return;
+  const host = document.querySelector('[data-testid="stApp"]') || document.body;
+  const canvas = document.createElement('canvas');
+  canvas.id = 'liquid-bg';
+  canvas.setAttribute('aria-hidden', 'true');
+  canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:-1';
+  host.style.isolation = 'isolate';  // keeps the canvas above the page colour and below all content
+  host.prepend(canvas);
+  const ctx = canvas.getContext('2d');
+  const blobs = ['34,211,238', '124,58,237', '52,211,153', '59,130,246', '167,139,250']
+    .map((rgb, i) => ({ rgb, phase: i * 1.7, x: 0.15 + 0.17 * i, y: 0.3 + 0.15 * (i % 3) }));
+  const pointer = { x: 0.5, y: 0.5 };
+  const state = window.__liquidBg = { frames: 0, running: false };
+  let frame = 0, last = 0, missingSince = 0;
+
+  function draw(now) {
+    frame = requestAnimationFrame(draw);
+    if (now - last < 33) return;  // at most about 30 frames a second
+    last = now;
+    // Switched off or signed out: Streamlit removes the marker, so clean up shortly after.
+    if (document.getElementById('liquid-bg-on')) missingSince = 0;
+    else if (!missingSince) missingSince = now;
+    else if (now - missingSince > 500) return stop();
+
+    const w = Math.ceil(innerWidth / 8), h = Math.ceil(innerHeight / 8);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    ctx.clearRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+    const t = now / 6000, radius = Math.max(w, h) * 0.26;
+    blobs.forEach((b, i) => {
+      const pull = 0.12 + 0.12 * i;  // each blob leans towards the pointer by a different amount
+      const tx = 0.5 + 0.38 * Math.sin(t * (1 + i * 0.13) + b.phase);
+      const ty = 0.5 + 0.38 * Math.cos(t * (0.8 + i * 0.17) + b.phase);
+      b.x += (tx * (1 - pull) + pointer.x * pull - b.x) * 0.05;
+      b.y += (ty * (1 - pull) + pointer.y * pull - b.y) * 0.05;
+      const glow = ctx.createRadialGradient(b.x * w, b.y * h, 0, b.x * w, b.y * h, radius);
+      glow.addColorStop(0, `rgba(${b.rgb},0.20)`);
+      glow.addColorStop(1, `rgba(${b.rgb},0)`);
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, w, h);
+    });
+    state.frames++;
+  }
+
+  const move = (e) => { pointer.x = e.clientX / innerWidth; pointer.y = e.clientY / innerHeight; };
+  const play = () => { if (!state.running && !document.hidden) { state.running = true; frame = requestAnimationFrame(draw); } };
+  const pause = () => { state.running = false; cancelAnimationFrame(frame); };
+  const onVisibility = () => (document.hidden ? pause() : play());
+  const onCalm = () => { if (calm.matches) stop(); };
+  function stop() {
+    pause();
+    canvas.remove();
+    removeEventListener('pointermove', move);
+    document.removeEventListener('visibilitychange', onVisibility);
+    calm.removeEventListener('change', onCalm);
+    delete window.__liquidBg;
+  }
+  addEventListener('pointermove', move, { passive: true });
+  document.addEventListener('visibilitychange', onVisibility);
+  calm.addEventListener('change', onCalm);
+  play();
+})();
+</script>
+"""
+
+
+def liquid_background() -> None:
+    """Opt-in animated background. Stops by itself once this element is no longer on the page."""
+    st.html(_LIQUID_BACKGROUND, unsafe_allow_javascript=True)
+
+
 def inject_theme() -> None:
     st.markdown(f"<style>{_CSS}</style>", unsafe_allow_html=True)
 

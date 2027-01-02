@@ -163,6 +163,8 @@ Optional scoring API (`/score` needs `SCORING_API_KEY`, at least 24 characters, 
 uvicorn src.api.main:app --port 8000
 ```
 
+Optional Windmill: set `SCORING_API_KEY` in your shell or `.env`, then run `docker compose -f docker-compose.windmill.yml up -d`. The compose file passes the key to scripts. Run `src/automation/windmill_retention_flow.py` with at least one event. On Linux, start the API with `--host 0.0.0.0` so the container can reach it (trusted networks only).
+
 ---
 
 ## Verification & Testing

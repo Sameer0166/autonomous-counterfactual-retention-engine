@@ -21,6 +21,10 @@ services:
       DATABASE_URL: postgres://windmill:windmill_local_password@windmill_db:5432/windmill?sslmode=disable
       MODE: standalone
       BASE_URL: http://localhost:8001
+      # Windmill passes a worker variable to scripts only if it is listed here.
+      WHITELIST_ENVS: SCORING_API_KEY,SCORING_API_URL
+      SCORING_API_KEY: ${SCORING_API_KEY:-}
+      SCORING_API_URL: ${WINDMILL_SCORING_API_URL:-http://host.docker.internal:8000}
     ports:
       - "8001:8000"
     extra_hosts:
